@@ -20,7 +20,6 @@ import subprocess
 import time
 from pathlib import Path
 from telethon import TelegramClient, Button, events
-from telethon.tl.types import KeyboardButton, ReplyKeyboardMarkup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("bot")
@@ -29,7 +28,7 @@ API_ID = 37017516
 API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
 BOT_TOKEN = "9226898275:AAG_BO4w8rO6mw16xKmYJn32tSmhuKdgS6w"
 
-ADMIN_ID = 8935843354  # ← PON TU ID AQUÍ (obtén con @userinfobot)
+ADMIN_ID = 8935843354  # ← dueño: Niurca
 
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
 videos = {}
@@ -448,7 +447,7 @@ class ColaGlobal:
         try:
             while (chat_id, msg_id) in self.observers:
                 await asyncio.sleep(4)
-                if time.time() - inicio > 1800:  # 30 min máximo
+                if time.time() - inicio > 1800:
                     break
                 ev = self.observers.get((chat_id, msg_id))
                 if not ev:
@@ -933,16 +932,18 @@ async def broadcast_all(texto, botones=None):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  TECLADO FIJO
+#  TECLADO FIJO (usa Button.text → sin TypeError)
 # ═══════════════════════════════════════════════════════════════
 KB_TEXTS = {"📊 Top", "📜 Historial", "⏳ Cola", "📤 Enviar video"}
 
 
 def main_kb():
-    return ReplyKeyboardMarkup([
-        [KeyboardButton("📊 Top"), KeyboardButton("📜 Historial")],
-        [KeyboardButton("⏳ Cola"), KeyboardButton("📤 Enviar video")],
-    ], resize=True, persistent=True)
+    return [
+        [Button.text("📊 Top", resize=True, persistent=True),
+         Button.text("📜 Historial")],
+        [Button.text("⏳ Cola"),
+         Button.text("📤 Enviar video")],
+    ]
 
 
 # ═══════════════════════════════════════════════════════════════
