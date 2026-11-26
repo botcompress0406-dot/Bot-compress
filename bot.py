@@ -3,11 +3,14 @@
    VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT
    - Recuadros futuristas (┎ ┠ ┖), small-caps, progreso idéntico
    - Solo ofrece calidades que REALMENTE reducen el tamaño
-   - Marca: COMPRIMIDO · CREADOR NIURCA YA
-   - Descarga más rápida (callbacks throttleados)
+   - Marca: COMPRIMIDO · CREADOR NIURCA
+   - Salida validada (moov al inicio + duración > 0) para evitar 0:00
+   - Menú principal: Top de uso · Historial · Cola (tiempo real) · Admin
+   - Cola global FIFO con posiciones en vivo (#2 de 5 → #1 de 4, etc.)
 =============================================================================
 """
 import asyncio
+import json
 import logging
 import os
 import re
@@ -24,23 +27,73 @@ API_ID = 37017516
 API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
 BOT_TOKEN = "9226898275:AAG_BO4w8rO6mw16xKmYJn32tSmhuKdgS6w"
 
+# ── Tu ID de Telegram (para el menú de administración) ─────────────────────
+ADMIN_ID = 0  # ← PON TU ID AQUÍ. 0 = admin desactivado.
+
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
 videos = {}
 EXT = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v")
 
 BITRATE_TARGETS = {360: 400, 480: 800, 720: 1600, 1080: 3000}
-
 INTENTOS = {
     360:  [(400, "ultrafast", 64, True),  (280, "superfast", 48, True),  (180, "superfast", 32, True)],
     480:  [(800, "ultrafast", 96, True),  (550, "superfast", 64, True),  (350, "superfast", 48, True)],
     720:  [(1600, "ultrafast", 96, False),(1100, "superfast", 96, False),(800, "superfast", 64, False)],
     1080: [(3000, "ultrafast", 128, False),(2000, "superfast", 96, False),(1500, "superfast", 96, False)],
 }
-
-CREATOR_TAG = "🚀 ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ ʏᴀ"
+CREATOR_TAG = "🚀 ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
 
 # ═══════════════════════════════════════════════════════════════
-#  SISTEMA VISUAL (small-caps + recuadro, idéntico a JK DOWN BOT)
+#  ESTADÍSTICAS PERSISTENTES
+# ═══════════════════════════════════════════════════════════════
+STATS_FILE = Path("stats.json")
+_stats_lock = asyncio.Lock()
+_stats = {"users": {}, "historial": []}
+
+
+def _load_stats():
+    if STATS_FILE.exists():
+        try:
+            data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+            data.setdefault("users", {})
+            data.setdefault("historial", [])
+            return data
+        except Exception as e:
+            log.warning(f"No se pudo leer stats.json: {e}")
+    return {"users": {}, "historial": []}
+
+
+_stats = _load_stats()
+
+
+async def registrar_uso(user_id, nombre, username, size_in, size_out, calidad):
+    async with _stats_lock:
+        key = str(user_id)
+        u = _stats["users"].setdefault(key, {
+            "name": nombre, "username": username,
+            "total_original": 0, "total_comprimido": 0, "count": 0,
+            "first_seen": time.time(), "last_seen": time.time(),
+        })
+        u["name"] = nombre or u.get("name") or ""
+        u["username"] = username or u.get("username") or ""
+        u["total_original"] += size_in
+        u["total_comprimido"] += size_out
+        u["count"] += 1
+        u["last_seen"] = time.time()
+        _stats["historial"].insert(0, {
+            "user_id": user_id, "name": nombre or "", "username": username or "",
+            "original": size_in, "comprimido": size_out,
+            "calidad": calidad, "ts": time.time(),
+        })
+        _stats["historial"] = _stats["historial"][:1000]
+        try:
+            STATS_FILE.write_text(json.dumps(_stats, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:
+            log.warning(f"No se pudo guardar stats.json: {e}")
+
+
+# ═══════════════════════════════════════════════════════════════
+#  SISTEMA VISUAL
 # ═══════════════════════════════════════════════════════════════
 _SMALL_CAPS_MAP = {
     "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ꜰ",
@@ -55,11 +108,8 @@ _SMALL_CAPS_FULL = {}
 for _k, _v in _SMALL_CAPS_MAP.items():
     _SMALL_CAPS_FULL[_k] = _v
     _SMALL_CAPS_FULL[_k.upper()] = _v
-
 SMALL_CAPS = str.maketrans(_SMALL_CAPS_FULL)
 
-# Protegemos URLs, menciones, tokens \x00..\x00, bloques <code>...</code>,
-# <pre>...</pre>, tags HTML y números (enteros o decimales).
 PRESERVED_UI_TOKEN = re.compile(
     r"(https?://[^\s<>]+|@[a-zA-Z0-9_]+|\x00[^\x00]+\x00"
     r"|<code>.*?</code>|<pre>.*?</pre>|<[^>]+>"
@@ -82,7 +132,6 @@ PROTECTED_PATTERN = re.compile(r"(<[^>]+>|\{mono:[^}]+})")
 
 
 def card(title: str, lines) -> str:
-    """Recuadro futurista cerrado idéntico a JK DOWN BOT."""
     header_title = sc(title) if "<" not in title else title
     flat_lines = []
     for item in lines:
@@ -92,7 +141,6 @@ def card(title: str, lines) -> str:
             flat_lines.extend(item.split("\n"))
         else:
             flat_lines.append(str(item))
-
     raw_items = []
     for line in flat_lines:
         line_str = str(line)
@@ -100,7 +148,6 @@ def card(title: str, lines) -> str:
         if not clean_check or clean_check in {"┃", "│", "|"}:
             raw_items.append("┃")
             continue
-
         protected_parts = []
 
         def _save_protected(match):
@@ -115,7 +162,6 @@ def card(title: str, lines) -> str:
         protected = PROTECTED_PATTERN.sub(_save_protected, line_str)
         for i_idx, val in enumerate(protected_parts):
             protected = protected.replace(f"\x00__{i_idx}__\x00", val)
-
         clean_line = protected.strip()
         if not clean_line or clean_line in {"┃", "│", "|"}:
             raw_items.append("┃")
@@ -129,16 +175,13 @@ def card(title: str, lines) -> str:
             elif clean_line.startswith("┖"):
                 clean_line = clean_line[1:].strip()
             raw_items.append(sc(clean_line))
-
     while raw_items and raw_items[-1] == "┃":
         raw_items.pop()
-
     last_content_idx = -1
     for i in range(len(raw_items) - 1, -1, -1):
         if raw_items[i] != "┃":
             last_content_idx = i
             break
-
     out = [f"┎ <b>{header_title}</b>", "┠─────────────────────"]
     for i, it in enumerate(raw_items):
         if it == "┃":
@@ -151,7 +194,7 @@ def card(title: str, lines) -> str:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  HELPERS DE FORMATO
+#  HELPERS
 # ═══════════════════════════════════════════════════════════════
 def fmt_size(n):
     if not n:
@@ -170,6 +213,17 @@ def fmt_dur(seg):
     h, r = divmod(seg, 3600)
     m, s = divmod(r, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def hace(seg):
+    seg = int(seg)
+    if seg < 60:
+        return f"{seg}s"
+    m, s = divmod(seg, 60)
+    if m < 60:
+        return f"{m}m {s}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m}m"
 
 
 def barra(pct, ancho=15):
@@ -196,11 +250,10 @@ def estimar_salida(size_orig, dur_seg, calidad):
 
 
 def available_qualities(size, dur, dims):
-    """Solo calidades que NO hacen upscale y que reducen el tamaño real."""
     options = []
     for q in (360, 480, 720, 1080):
         if dims and q > dims[1]:
-            continue  # nunca ofrecer subir resolución
+            continue
         if not size or not dur:
             options.append(q)
             continue
@@ -210,7 +263,7 @@ def available_qualities(size, dur, dims):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  PROBES (igual que antes)
+#  PROBES
 # ═══════════════════════════════════════════════════════════════
 def _probe_ffprobe(entrada):
     try:
@@ -261,8 +314,205 @@ def duracion_video(entrada):
         return 0.0
 
 
+def validar_video(path):
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode != 0:
+            return False
+        try:
+            dur = float(r.stdout.strip() or 0)
+        except ValueError:
+            return False
+        if dur <= 0:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(1024 * 1024)
+        if b"moov" not in head:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+async def remux_seguro(entrada, salida):
+    tmp = salida + ".remux.mp4"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-nostdin", "-hide_banner",
+            "-i", entrada,
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-c", "copy",
+            "-movflags", "+faststart",
+            "-max_muxing_queue_size", "4096",
+            tmp,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+        if proc.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, salida)
+            return True
+    except Exception as e:
+        log.warning(f"remux falló: {e}")
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    return False
+
+
 # ═══════════════════════════════════════════════════════════════
-#  COMPRESIÓN (más rápida: ultrafast primero + progreso tipo JK)
+#  COLA GLOBAL EN TIEMPO REAL
+# ═══════════════════════════════════════════════════════════════
+class ColaGlobal:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.items = []          # [{user_id, chat_id, name, calidad, size, dato, event, added_at}]
+        self.procesando = None
+        self.observers = {}      # (chat_id, msg_id) -> event  (vistas "cola" abiertas)
+
+    async def posicion(self, user_id):
+        async with self.lock:
+            for i, it in enumerate(self.items):
+                if it["user_id"] == user_id:
+                    total = len(self.items) + (1 if self.procesando else 0)
+                    return i + 1 + (1 if self.procesando else 0), total
+        return None, 0
+
+    async def esta_procesando(self, user_id):
+        async with self.lock:
+            return self.procesando is not None and self.procesando["user_id"] == user_id
+
+    async def agregar(self, item):
+        async with self.lock:
+            self.items.append(item)
+        await self._broadcast()
+
+    async def cancelar(self, user_id):
+        async with self.lock:
+            self.items = [i for i in self.items if i["user_id"] != user_id]
+        await self._broadcast()
+
+    async def cancelar_silencioso(self, user_id):
+        async with self.lock:
+            removed = None
+            new_items = []
+            for it in self.items:
+                if it["user_id"] == user_id:
+                    removed = it
+                else:
+                    new_items.append(it)
+            self.items = new_items
+        if removed and removed.get("event"):
+            try:
+                await removed["event"].delete()
+            except Exception:
+                pass
+        await self._broadcast()
+
+    async def pop_next(self):
+        async with self.lock:
+            if not self.items:
+                self.procesando = None
+                return None
+            self.procesando = self.items.pop(0)
+        await self._broadcast()
+        return self.procesando
+
+    async def terminar(self):
+        async with self.lock:
+            self.procesando = None
+        await self._broadcast()
+
+    def add_observer(self, chat_id, msg_id, event):
+        self.observers[(chat_id, msg_id)] = event
+
+    def remove_observer(self, chat_id, msg_id):
+        self.observers.pop((chat_id, msg_id), None)
+
+    async def snapshot(self):
+        async with self.lock:
+            return list(self.items), self.procesando
+
+    async def _broadcast(self):
+        items_snap, proc = await self.snapshot()
+        obs_snap = dict(self.observers)
+        tasks = []
+        total = len(items_snap) + (1 if proc else 0)
+        offset = 1 if proc else 0
+        for i, it in enumerate(items_snap):
+            ev = it.get("event")
+            if ev:
+                tasks.append(self._render_pos(ev, it, i + 1 + offset, total))
+        for key, ev in obs_snap.items():
+            tasks.append(self._render_cola(ev))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _render_pos(self, event, item, pos, total):
+        try:
+            await event.edit(
+                card("⏳ ᴇɴ ᴄᴏʟᴀ", [
+                    f"📁 {{mono:{item['name']}}}",
+                    f"🎯 {item['calidad']}ᴘ · {fmt_size(item['size'])}",
+                    "",
+                    f"📍 Estás en la posición #{pos} de {total}",
+                    "",
+                    CREATOR_TAG,
+                ]),
+                buttons=[[Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"cancel:queue")]],
+                parse_mode="html",
+            )
+        except Exception:
+            pass
+
+    async def _render_cola(self, event):
+        items_snap, proc = await self.snapshot()
+        try:
+            await event.edit(
+                self._texto_cola(items_snap, proc),
+                buttons=[[Button.inline("🔙 ᴠᴏʟᴠᴇʀ", b"menu")]],
+                parse_mode="html",
+            )
+        except Exception:
+            pass
+
+    def _texto_cola(self, items_snap, proc):
+        if not items_snap and not proc:
+            return card("⏳ ᴄᴏʟᴀ", [
+                "No hay operaciones en curso.",
+                "",
+                CREATOR_TAG,
+            ])
+        ahora = time.time()
+        lineas = []
+        if proc:
+            nm = proc.get("name") or str(proc.get("user_id"))
+            lineas.append("⚙️ ᴘʀᴏᴄᴇꜱᴀɴᴅᴏ ᴀʜᴏʀᴀ:")
+            lineas.append(f"• {nm} · {proc['calidad']}ᴘ")
+            lineas.append(f"   ⏱ hace {hace(int(ahora - proc['added_at']))}")
+            lineas.append("")
+        if items_snap:
+            lineas.append(f"👥 ᴇꜱᴘᴇʀᴀɴᴅᴏ ({len(items_snap)}):")
+            for i, it in enumerate(items_snap, 1):
+                nm = it.get("name") or str(it.get("user_id"))
+                lineas.append(f"#{i} {nm} · {it['calidad']}ᴘ")
+                lineas.append(f"   ⏱ hace {hace(int(ahora - it['added_at']))}")
+        lineas += ["", CREATOR_TAG]
+        return card("⏳ ᴄᴏʟᴀ", lineas)
+
+
+cola = ColaGlobal()
+
+
+# ═══════════════════════════════════════════════════════════════
+#  COMPRESIÓN
 # ═══════════════════════════════════════════════════════════════
 async def comprimir(entrada, salida, calidad, dims, event):
     if not os.path.exists(entrada):
@@ -271,46 +521,55 @@ async def comprimir(entrada, salida, calidad, dims, event):
     dims_out = calcular_dims(calidad, dims)
     size_in = os.path.getsize(entrada)
     dur_total = duracion_video(entrada)
-
     intentos = INTENTOS.get(calidad, INTENTOS[480])
-    size_out = size_in
-    br_final = intentos[0][0]
 
     for i, (br, preset, br_a, mono) in enumerate(intentos):
-        cmd = ["ffmpeg", "-y", "-nostdin", "-i", entrada]
+        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-i", entrada]
         if dims_out:
-            cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}"]
+            cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}:flags=bicubic"]
         cmd += [
-            "-c:v", "libx264", "-preset", preset, "-b:v", f"{br}k",
-            "-maxrate", f"{int(br * 1.3)}k", "-bufsize", f"{br * 2}k",
-            "-threads", "0", "-c:a", "aac", "-b:a", f"{br_a}k",
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-sn", "-dn",
+            "-c:v", "libx264", "-preset", preset,
+            "-b:v", f"{br}k",
+            "-maxrate", f"{int(br * 1.3)}k",
+            "-bufsize", f"{br * 2}k",
+            "-pix_fmt", "yuv420p", "-profile:v", "main",
+            "-fflags", "+genpts",
+            "-avoid_negative_ts", "make_zero",
+            "-threads", "0",
+            "-c:a", "aac", "-b:a", f"{br_a}k",
         ]
         if mono:
             cmd += ["-ac", "1"]
-        cmd += ["-movflags", "+faststart", "-max_muxing_queue_size", "1024",
-                "-progress", "pipe:2", salida]
+        cmd += ["-movflags", "+faststart", "-max_muxing_queue_size", "4096", salida]
 
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
-
         inicio = time.time()
-        ultimo = 0.0
-        async for linea in proc.stderr:
-            t = linea.decode(errors="ignore").strip()
-            if t.startswith("out_time_ms="):
+        ultimo = [0.0]
+
+        async def lector(i_val=i, br_val=br, preset_val=preset):
+            async for linea in proc.stderr:
+                t = linea.decode(errors="ignore").strip()
+                if not t.startswith("out_time_ms="):
+                    continue
                 try:
-                    ms = int(t.split("=")[1])
+                    ms = int(t.split("=", 1)[1])
                 except ValueError:
                     continue
-                if dur_total > 0 and (time.time() - ultimo >= 0.9 or i > 0):
-                    ultimo = time.time()
+                now = time.time()
+                if dur_total > 0 and now - ultimo[0] >= 1.0:
+                    ultimo[0] = now
                     pct = min(100.0, (ms / 1_000_000) / dur_total * 100)
                     etiqueta = (
-                        f"⚙️ COMPRIMIENDO A {calidad}P" if i == 0
-                        else f"🔁 APRETANDO MÁS ({i+1}/{len(intentos)})"
+                        f"⚙️ COMPRIMIENDO A {calidad}P" if i_val == 0
+                        else f"🔁 APRETANDO MÁS ({i_val + 1}/{len(intentos)})"
                     )
-                    elapsed = max(0.001, time.time() - inicio)
+                    elapsed = max(0.001, now - inicio)
                     bytes_proc = size_in * (pct / 100)
                     vel_mbps = bytes_proc / 1024 / 1024 / elapsed
                     restante = size_in - bytes_proc
@@ -318,8 +577,8 @@ async def comprimir(entrada, salida, calidad, dims, event):
                     try:
                         await event.edit(
                             card(etiqueta, [
-                                f"🎚 Bitrate: {br}kbps",
-                                f"🎛 Preset: {preset}",
+                                f"🎚 Bitrate: {br_val}kbps",
+                                f"🎛 Preset: {preset_val}",
                                 f"{{mono:{barra(pct)}}}  {pct:.1f}%",
                                 "",
                                 f"📊 Porcentaje: {pct:.2f}%",
@@ -333,20 +592,224 @@ async def comprimir(entrada, salida, calidad, dims, event):
                         )
                     except Exception:
                         pass
-            elif t.startswith("progress=end"):
-                break
 
+        reader_task = asyncio.create_task(lector())
         await proc.wait()
+        await reader_task
+
         if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg código {proc.returncode}")
+            if i == len(intentos) - 1:
+                raise RuntimeError(f"ffmpeg falló (código {proc.returncode})")
+            continue
+
+        if not validar_video(salida):
+            await remux_seguro(salida, salida)
+            if not validar_video(salida):
+                if i == len(intentos) - 1:
+                    raise RuntimeError("No se pudo generar un video válido")
+                continue
 
         size_out = os.path.getsize(salida)
-        br_final = br
+        if size_out == 0:
+            if i == len(intentos) - 1:
+                raise RuntimeError("Archivo de salida vacío")
+            continue
 
         if size_out < size_in * 0.85 or i == len(intentos) - 1:
-            break
+            return size_out, br
 
-    return size_out, br_final
+    raise RuntimeError("No se pudo comprimir el video")
+
+
+# ═══════════════════════════════════════════════════════════════
+#  EJECUCIÓN DE UN ITEM DE LA COLA
+# ═══════════════════════════════════════════════════════════════
+async def ejecutar_item(item):
+    event = item["event"]
+    dato = item["dato"]
+    calidad = item["calidad"]
+    nombre = dato["name"]
+    size = dato["size"]
+    user_id = item["user_id"]
+    chat_id = item["chat_id"]
+
+    carpeta = os.path.abspath(f"descargas_{user_id}_{int(time.time())}")
+    os.makedirs(carpeta, exist_ok=True)
+    nombre_limpio = re.sub(r"[^\w\-_\. ]", "_", nombre)
+    entrada = os.path.join(carpeta, f"original_{nombre_limpio}")
+    dato["carpeta"] = carpeta
+    dato["entrada"] = entrada
+
+    try:
+        await event.edit(
+            card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
+                f"📁 {{mono:{nombre}}}",
+                f"📦 {fmt_size(size)}",
+                f"{{mono:{barra(0)}}}  0%",
+                "",
+                f"⚙️ Eres el siguiente (#1) · procesando…",
+                "",
+                CREATOR_TAG,
+            ]),
+            parse_mode="html",
+        )
+    except Exception:
+        pass
+
+    inicio = time.time()
+    last_update = [0.0]
+
+    async def cb(current, total):
+        now = time.time()
+        if now - last_update[0] < 1.0 and current < total:
+            return
+        last_update[0] = now
+        pct = current / total * 100 if total else 0
+        elapsed = max(0.001, now - inicio)
+        speed_bps = current / elapsed
+        speed_mbps = speed_bps / 1024 / 1024
+        remaining = max(0, (total or 0) - current)
+        eta = int(remaining / speed_bps) if speed_bps > 0 else 0
+        try:
+            await event.edit(
+                card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
+                    f"📁 {{mono:{nombre}}}",
+                    "",
+                    f"{{mono:{barra(pct)}}}  {pct:.1f}%",
+                    "",
+                    f"📊 Procesado: {fmt_size(current)}/{fmt_size(total)}",
+                    f"⚡ Velocidad: {speed_mbps:.2f} MB/s",
+                    f"⏱ ETA: {eta}s",
+                    "",
+                    CREATOR_TAG,
+                ]),
+                parse_mode="html",
+            )
+        except Exception:
+            pass
+
+    try:
+        ruta_descargada = await bot.download_media(dato["msg"], file=entrada, progress_callback=cb)
+        if not ruta_descargada or not os.path.exists(ruta_descargada):
+            raise Exception("La descarga falló o el archivo no se encontró.")
+        entrada = ruta_descargada
+    except Exception as e:
+        log.exception("descarga")
+        shutil.rmtree(carpeta, ignore_errors=True)
+        try:
+            await event.edit(f"❌ Error al descargar: {e}", parse_mode="html")
+        except Exception:
+            pass
+        return
+
+    if not dato.get("dims"):
+        dato["dims"] = await asyncio.to_thread(obtener_dimensiones, entrada)
+
+    salida = os.path.join(carpeta, f"video_{calidad}p.mp4")
+    try:
+        size_out, br_final = await comprimir(entrada, salida, calidad, dato["dims"], event)
+    except Exception as e:
+        log.exception("compresión")
+        shutil.rmtree(carpeta, ignore_errors=True)
+        try:
+            await event.edit(f"❌ Error al comprimir: {e}", parse_mode="html")
+        except Exception:
+            pass
+        return
+
+    if not validar_video(salida):
+        log.error("Archivo final inválido, abortando envío")
+        shutil.rmtree(carpeta, ignore_errors=True)
+        try:
+            await event.edit(
+                card("❌ ᴇʀʀᴏʀ", [
+                    "El video comprimido no es válido.",
+                    "Prueba con otra calidad.",
+                    "",
+                    CREATOR_TAG,
+                ]),
+                parse_mode="html",
+            )
+        except Exception:
+            pass
+        return
+
+    try:
+        red = int((1 - size_out / size) * 100) if size else 0
+        tendencia = f"📉 -{red}%" if red > 0 else f"📈 +{abs(red)}%"
+        nota = "" if red > 0 else "\n⚠️ El archivo quedó más grande."
+        caption = card("✅ ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀɪᴍɪᴅᴏ", [
+            f"🎯 Calidad: {calidad}ᴘ · {br_final}kbps",
+            f"📦 Original: {fmt_size(size)}",
+            f"📦 Comprimido: {fmt_size(size_out)}",
+            f"📊 {tendencia}{nota}",
+            "",
+            CREATOR_TAG,
+        ])
+        await bot.send_file(
+            chat_id, salida,
+            caption=caption,
+            parse_mode="html",
+            supports_streaming=True,
+        )
+        try:
+            await event.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        log.exception("envío")
+        try:
+            await event.edit(f"❌ Error al enviar: {e}", parse_mode="html")
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(carpeta, ignore_errors=True)
+        videos.pop((chat_id, user_id), None)
+        # Registrar uso
+        try:
+            sender = await event.get_sender()
+            nm = (getattr(sender, "first_name", "") or "") if sender else ""
+            un = getattr(sender, "username", "") if sender else ""
+            await registrar_uso(user_id, nm, un or "", size, size_out, calidad)
+        except Exception:
+            pass
+
+
+async def worker_cola():
+    log.info("▶️ Worker de cola iniciado")
+    while True:
+        try:
+            item = await cola.pop_next()
+            if item is None:
+                await asyncio.sleep(0.5)
+                continue
+            try:
+                await ejecutar_item(item)
+            except Exception as e:
+                log.exception("worker job")
+                try:
+                    await item["event"].edit(f"❌ Error: {e}", parse_mode="html")
+                except Exception:
+                    pass
+            finally:
+                await cola.terminar()
+        except asyncio.CancelledError:
+            log.info("Worker cancelado")
+            break
+        except Exception:
+            log.exception("worker loop")
+            await asyncio.sleep(1)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  BOTONES
+# ═══════════════════════════════════════════════════════════════
+def boton_menu():
+    return [[Button.inline("📊 ᴍᴇɴᴜ", b"menu")]]
+
+
+def botones_volver():
+    return [[Button.inline("🔙 ᴠᴏʟᴠᴇʀ", b"menu")]]
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -365,10 +828,202 @@ async def cmd_start(event):
         "• 🖥 1080p — Full HD",
         "",
         "📤 Envía el video para empezar.",
+        "📊 O abre el menú para más.",
         "",
         CREATOR_TAG,
     ])
-    await event.respond(texto, parse_mode="html")
+    await event.respond(texto, parse_mode="html", buttons=boton_menu())
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^menu$"))
+async def cb_menu(event):
+    cola.remove_observer(event.chat_id, event.msg_id)
+    es_admin = event.sender_id == ADMIN_ID
+    pos, total = await cola.posicion(event.sender_id)
+    procesando = await cola.esta_procesando(event.sender_id)
+
+    botones = []
+    if procesando:
+        botones.append([Button.inline("⚙️ ᴛᴜ ᴠɪᴅᴇᴏ ꜱᴇ ᴘʀᴏᴄᴇꜱᴀ", b"noop")])
+    elif pos:
+        botones.append([Button.inline(f"📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ (#{pos}/{total})", b"mipos")])
+
+    botones.append([Button.inline("📊 ᴛᴏᴘ ᴜꜱᴏ", b"top"),
+                    Button.inline("📜 ʜɪꜱᴛᴏʀɪᴀʟ", b"hist")])
+    botones.append([Button.inline("⏳ ᴄᴏʟᴀ (ᴛɪᴇᴍᴘᴏ ʀᴇᴀʟ)", b"cola")])
+    if es_admin:
+        botones.append([Button.inline("🛡 ᴀᴅᴍɪɴ", b"admin")])
+    botones.append([Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")])
+
+    lineas = [
+        "💡 Elige una opción:",
+        "",
+        "📊 ᴛᴏᴘ — quién más sube",
+        "📜 ʜɪꜱᴛᴏʀɪᴀʟ — tus compresiones",
+        "⏳ ᴄᴏʟᴀ — operaciones en vivo",
+    ]
+    if es_admin:
+        lineas.append("🛡 ᴀᴅᴍɪɴ — solo dueño")
+    lineas += ["", CREATOR_TAG]
+
+    await event.answer()
+    await event.edit(
+        card("📋 ᴍᴇɴᴜ ᴘʀɪɴᴄɪᴘᴀʟ", lineas),
+        buttons=botones, parse_mode="html",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^noop$"))
+async def cb_noop(event):
+    await event.answer()
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^mipos$"))
+async def cb_mipos(event):
+    cola.remove_observer(event.chat_id, event.msg_id)
+    if await cola.esta_procesando(event.sender_id):
+        texto = card("📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ", [
+            "⚙️ Tu video se está procesando.",
+            "",
+            "Cuando termine te envío el resultado.",
+            "",
+            CREATOR_TAG,
+        ])
+    else:
+        pos, total = await cola.posicion(event.sender_id)
+        if pos is None:
+            texto = card("📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ", [
+                "No estás en la cola.",
+                "",
+                "Envía un video para empezar.",
+                "",
+                CREATOR_TAG,
+            ])
+        else:
+            texto = card("📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ", [
+                f"Estás en la posición #{pos}",
+                f"de {total} en total.",
+                "",
+                "🔄 Se actualiza en tiempo real.",
+                "",
+                CREATOR_TAG,
+            ])
+    await event.answer()
+    await event.edit(texto, buttons=botones_volver(), parse_mode="html")
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^top$"))
+async def cb_top(event):
+    cola.remove_observer(event.chat_id, event.msg_id)
+    users = list(_stats["users"].values())
+    if not users:
+        texto = card("📊 ᴛᴏᴘ ᴜꜱᴏ", [
+            "Aún no hay datos.", "", "Envía un video para empezar.", "", CREATOR_TAG,
+        ])
+    else:
+        users.sort(key=lambda u: u.get("total_original", 0), reverse=True)
+        lineas = []
+        for i, u in enumerate(users[:10], 1):
+            medalla = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
+            nm = u.get("name") or u.get("username") or "Anón"
+            lineas.append(f"{medalla} {nm}")
+            lineas.append(f"   📦 {fmt_size(u.get('total_original', 0))} · {u.get('count', 0)}×")
+        lineas += ["", CREATOR_TAG]
+        texto = card("📊 ᴛᴏᴘ ᴜꜱᴏ", lineas)
+    await event.answer()
+    await event.edit(texto, buttons=botones_volver(), parse_mode="html")
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^hist$"))
+async def cb_hist(event):
+    cola.remove_observer(event.chat_id, event.msg_id)
+    uid = event.sender_id
+    if ADMIN_ID and uid == ADMIN_ID:
+        items = _stats["historial"][:15]
+        titulo = "📜 ʜɪꜱᴛᴏʀɪᴀʟ ɢʟᴏʙᴀʟ"
+        ver_todos = True
+    else:
+        items = [h for h in _stats["historial"] if h.get("user_id") == uid][:15]
+        titulo = "📜 ᴛᴜ ʜɪꜱᴛᴏʀɪᴀʟ"
+        ver_todos = False
+    if not items:
+        texto = card(titulo, ["Sin compresiones registradas.", "", CREATOR_TAG])
+    else:
+        lineas = []
+        for h in items:
+            fecha = time.strftime("%d/%m %H:%M", time.localtime(h["ts"]))
+            lineas.append(f"• {fecha} · {h['calidad']}ᴘ")
+            lineas.append(f"   {fmt_size(h['original'])} → {fmt_size(h['comprimido'])}")
+            if ver_todos:
+                nm = h.get("name") or h.get("username") or str(h.get("user_id"))
+                lineas.append(f"   👤 {nm}")
+        lineas += ["", CREATOR_TAG]
+        texto = card(titulo, lineas)
+    await event.answer()
+    await event.edit(texto, buttons=botones_volver(), parse_mode="html")
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^cola$"))
+async def cb_cola(event):
+    # Registra esta vista como observador → se refresca sola en tiempo real
+    cola.add_observer(event.chat_id, event.msg_id, event)
+    items_snap, proc = await cola.snapshot()
+    await event.answer()
+    await event.edit(
+        cola._texto_cola(items_snap, proc),
+        buttons=[[Button.inline("🔙 ᴠᴏʟᴠᴇʀ", b"menu")]],
+        parse_mode="html",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^admin$"))
+async def cb_admin(event):
+    cola.remove_observer(event.chat_id, event.msg_id)
+    if not ADMIN_ID or event.sender_id != ADMIN_ID:
+        await event.answer("Solo el administrador.", alert=True)
+        return
+    await event.answer()
+    await event.edit(
+        card("🛡 ᴍᴇɴᴜ ᴀᴅᴍɪɴ", [
+            "Panel del dueño.",
+            "",
+            "🚧 En construcción.",
+            "Próximamente: ban, broadcast,",
+            "estadísticas globales, etc.",
+            "",
+            CREATOR_TAG,
+        ]),
+        buttons=botones_volver(),
+        parse_mode="html",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^cerrar$"))
+async def cb_cerrar(event):
+    cola.remove_observer(event.chat_id, event.msg_id)
+    await event.answer()
+    try:
+        await event.delete()
+    except Exception:
+        pass
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^cancel:queue$"))
+async def cb_cancel_queue(event):
+    await event.answer()
+    await cola.cancelar(event.sender_id)
+    await event.edit(
+        card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ", [
+            "Saliste de la cola.",
+            "",
+            "Envía otro video o pulsa /start",
+            "para empezar de nuevo.",
+            "",
+            CREATOR_TAG,
+        ]),
+        buttons=boton_menu(),
+        parse_mode="html",
+    )
 
 
 @bot.on(events.NewMessage(incoming=True, func=lambda e: e.message and e.message.file is not None))
@@ -380,6 +1035,21 @@ async def recibir(event):
     if not mime.startswith("video/") and not lname.endswith(EXT):
         await event.respond("🚫 Ese archivo no parece ser un video.")
         return
+
+    if await cola.esta_procesando(event.sender_id):
+        await event.respond(
+            card("⏳ ᴇꜱᴘᴇʀᴀ", [
+                "Tu video anterior se está procesando.",
+                "Espera a que termine y envía el nuevo.",
+                "",
+                CREATOR_TAG,
+            ]),
+            parse_mode="html",
+        )
+        return
+
+    # Cancela silenciosamente cualquier trabajo en cola
+    await cola.cancelar_silencioso(event.sender_id)
 
     key = (event.chat_id, event.sender_id)
     old = videos.pop(key, None)
@@ -458,25 +1128,20 @@ async def elegir(event):
     if not dato:
         await event.answer("Envía un video primero.", alert=True)
         return
-
     calidad = int(event.data.decode())
     if calidad not in dato.get("disponibles", []):
-        await event.answer("Calidad no disponible para este video.", alert=True)
+        await event.answer("Calidad no disponible.", alert=True)
         return
-
     size = dato["size"]
     est = estimar_salida(size, dato["dur"], calidad)
     if size and est >= size:
         await event.answer("Esta calidad no reduciría el tamaño.", alert=True)
         return
-
     red = int((1 - est / size) * 100) if size else 0
     aviso = (
         f"🔥 Reducción agresiva: -{red}%"
-        if red >= 70
-        else f"📉 Reducción estimada: -{red}%"
+        if red >= 70 else f"📉 Reducción estimada: -{red}%"
     )
-
     await event.answer()
     await event.edit(
         card("⚠️ ᴄᴏɴꜰɪʀᴍᴀʀ", [
@@ -512,114 +1177,36 @@ async def aceptar(event):
     key = (event.chat_id, event.sender_id)
     dato = videos.get(key)
     if not dato:
-        await event.answer("Sesión expirada, envía el video de nuevo.", alert=True)
+        await event.answer("Sesión expirada.", alert=True)
         return
 
-    carpeta = os.path.abspath(f"descargas_{event.sender_id}_{int(time.time())}")
-    os.makedirs(carpeta, exist_ok=True)
+    if await cola.esta_procesando(event.sender_id):
+        await event.answer("Tu video anterior aún se procesa.", alert=True)
+        return
+    pos, _ = await cola.posicion(event.sender_id)
+    if pos is not None:
+        await event.answer("Ya tienes un video en cola.", alert=True)
+        return
 
-    nombre_limpio = re.sub(r'[^\w\-_\. ]', '_', dato["name"])
-    entrada = os.path.join(carpeta, f"original_{nombre_limpio}")
-    dato["carpeta"] = carpeta
-    dato["entrada"] = entrada
-    nombre = dato["name"]
     size = dato["size"]
+    est = estimar_salida(size, dato["dur"], calidad)
+    if size and est >= size:
+        await event.answer("Esta calidad no reduciría el tamaño.", alert=True)
+        return
 
     await event.answer()
-    await event.edit(
-        card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
-            f"📁 {{mono:{nombre}}}",
-            f"📦 {fmt_size(size)}",
-            f"{{mono:{barra(0)}}}  0%",
-            CREATOR_TAG,
-        ]),
-        parse_mode="html",
-    )
 
-    inicio = time.time()
-    last_update = [0.0]
-
-    async def cb(current, total):
-        now = time.time()
-        if now - last_update[0] < 1.0 and current < total:
-            return
-        last_update[0] = now
-        pct = current / total * 100 if total else 0
-        elapsed = max(0.001, now - inicio)
-        speed_bps = current / elapsed
-        speed_mbps = speed_bps / 1024 / 1024
-        remaining = max(0, (total or 0) - current)
-        eta = int(remaining / speed_bps) if speed_bps > 0 else 0
-        try:
-            await event.edit(
-                card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
-                    f"📁 {{mono:{nombre}}}",
-                    "",
-                    f"{{mono:{barra(pct)}}}  {pct:.1f}%",
-                    "",
-                    f"📊 Procesado: {fmt_size(current)}/{fmt_size(total)}",
-                    f"⚡ Velocidad: {speed_mbps:.2f} MB/s",
-                    f"⏱ ETA: {eta}s",
-                    "",
-                    CREATOR_TAG,
-                ]),
-                parse_mode="html",
-            )
-        except Exception:
-            pass
-
-    try:
-        ruta_descargada = await bot.download_media(dato["msg"], file=entrada, progress_callback=cb)
-        if not ruta_descargada or not os.path.exists(ruta_descargada):
-            raise Exception("La descarga falló o el archivo no se encontró.")
-        entrada = ruta_descargada
-    except Exception as e:
-        log.exception("descarga")
-        shutil.rmtree(carpeta, ignore_errors=True)
-        videos.pop(key, None)
-        await event.edit(f"❌ Error al descargar: {e}", parse_mode="html")
-        return
-
-    if not dato["dims"]:
-        dato["dims"] = await asyncio.to_thread(obtener_dimensiones, entrada)
-
-    salida = os.path.join(carpeta, f"video_{calidad}p.mp4")
-    try:
-        size_out, br_final = await comprimir(entrada, salida, calidad, dato["dims"], event)
-    except Exception as e:
-        log.exception("compresión")
-        shutil.rmtree(carpeta, ignore_errors=True)
-        videos.pop(key, None)
-        await event.edit(f"❌ Error al comprimir: {e}", parse_mode="html")
-        return
-
-    try:
-        red = int((1 - size_out / size) * 100) if size else 0
-        tendencia = f"📉 -{red}%" if red > 0 else f"📈 +{abs(red)}%"
-        nota = "" if red > 0 else "\n⚠️ El archivo quedó más grande."
-
-        caption = card("✅ ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀɪᴍɪᴅᴏ", [
-            f"🎯 Calidad: {calidad}ᴘ · {br_final}kbps",
-            f"📦 Original: {fmt_size(size)}",
-            f"📦 Comprimido: {fmt_size(size_out)}",
-            f"📊 {tendencia}{nota}",
-            "",
-            CREATOR_TAG,
-        ])
-
-        await bot.send_file(
-            event.chat_id, salida,
-            caption=caption,
-            parse_mode="html",
-            supports_streaming=True,
-        )
-        await event.delete()
-    except Exception as e:
-        log.exception("envío")
-        await event.edit(f"❌ Error al enviar: {e}", parse_mode="html")
-    finally:
-        shutil.rmtree(carpeta, ignore_errors=True)
-        videos.pop(key, None)
+    item = {
+        "user_id": event.sender_id,
+        "chat_id": event.chat_id,
+        "name": dato["name"],
+        "calidad": calidad,
+        "size": size,
+        "dato": dato,
+        "event": event,
+        "added_at": time.time(),
+    }
+    await cola.agregar(item)
 
 
 @bot.on(events.NewMessage(incoming=True,
@@ -641,7 +1228,8 @@ async def main():
         raise RuntimeError("Falta ffmpeg/ffprobe. Instálalos con: sudo apt install ffmpeg")
     await bot.start(bot_token=BOT_TOKEN)
     yo = await bot.get_me()
-    log.info("✅ Bot @%s funcionando · CREADOR NIURCA YA", yo.username)
+    log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
+    asyncio.create_task(worker_cola())
     await bot.run_until_disconnected()
 
 
