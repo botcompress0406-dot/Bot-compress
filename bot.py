@@ -1,12 +1,12 @@
 """
 =============================================================================
    VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT
-   - Recuadros futuristas (┎ ┠ ┖), small-caps, progreso idéntico
-   - Solo ofrece calidades que REALMENTE reducen el tamaño
-   - Marca: COMPRIMIDO · CREADOR NIURCA
-   - Salida validada (moov al inicio + duración > 0) para evitar 0:00
-   - Menú principal: Top de uso · Historial · Cola (tiempo real) · Admin
-   - Cola global FIFO con posiciones en vivo (#2 de 5 → #1 de 4, etc.)
+   - Botones fijos abajo (Top · Historial · Cola · Enviar video)
+   - Pausar/Reanudar/Cancelar en descarga y compresión
+   - Historial con reenvío del video al tocar
+   - /admin: agregar/quitar admins, broadcast, stats, MANTENIMIENTO
+   - Cola con auto-refresh (se actualiza sola cada 4s)
+   - Creador: NIURCA
 =============================================================================
 """
 import asyncio
@@ -15,10 +15,12 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
 from telethon import TelegramClient, Button, events
+from telethon.tl.types import KeyboardButton, ReplyKeyboardMarkup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("bot")
@@ -27,8 +29,7 @@ API_ID = 37017516
 API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
 BOT_TOKEN = "9226898275:AAG_BO4w8rO6mw16xKmYJn32tSmhuKdgS6w"
 
-# ── Tu ID de Telegram (para el menú de administración) ─────────────────────
-ADMIN_ID = 0  # ← PON TU ID AQUÍ. 0 = admin desactivado.
+ADMIN_ID = 8935843354  # ← PON TU ID AQUÍ (obtén con @userinfobot)
 
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
 videos = {}
@@ -44,11 +45,11 @@ INTENTOS = {
 CREATOR_TAG = "🚀 ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTADÍSTICAS PERSISTENTES
+#  ESTADÍSTICAS + ADMINS + MANTENIMIENTO
 # ═══════════════════════════════════════════════════════════════
 STATS_FILE = Path("stats.json")
 _stats_lock = asyncio.Lock()
-_stats = {"users": {}, "historial": []}
+_stats = {"users": {}, "historial": [], "admins": [], "mantenimiento": False}
 
 
 def _load_stats():
@@ -57,16 +58,38 @@ def _load_stats():
             data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
             data.setdefault("users", {})
             data.setdefault("historial", [])
+            data.setdefault("admins", [])
+            data.setdefault("mantenimiento", False)
             return data
         except Exception as e:
             log.warning(f"No se pudo leer stats.json: {e}")
-    return {"users": {}, "historial": []}
+    return {"users": {}, "historial": [], "admins": [], "mantenimiento": False}
 
 
 _stats = _load_stats()
 
 
-async def registrar_uso(user_id, nombre, username, size_in, size_out, calidad):
+def save_stats():
+    try:
+        STATS_FILE.write_text(json.dumps(_stats, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log.warning(f"save_stats: {e}")
+
+
+def es_admin(user_id):
+    if not user_id:
+        return False
+    if ADMIN_ID and user_id == ADMIN_ID:
+        return True
+    return int(user_id) in [int(x) for x in _stats.get("admins", [])]
+
+
+def en_mantenimiento():
+    return bool(_stats.get("mantenimiento"))
+
+
+async def registrar_uso(user_id, nombre, username, size_in, size_out, calidad,
+                        chat_id=None, msg_id=None, filename=None):
     async with _stats_lock:
         key = str(user_id)
         u = _stats["users"].setdefault(key, {
@@ -84,12 +107,10 @@ async def registrar_uso(user_id, nombre, username, size_in, size_out, calidad):
             "user_id": user_id, "name": nombre or "", "username": username or "",
             "original": size_in, "comprimido": size_out,
             "calidad": calidad, "ts": time.time(),
+            "chat_id": chat_id, "msg_id": msg_id, "filename": filename or "",
         })
-        _stats["historial"] = _stats["historial"][:1000]
-        try:
-            STATS_FILE.write_text(json.dumps(_stats, ensure_ascii=False), encoding="utf-8")
-        except Exception as e:
-            log.warning(f"No se pudo guardar stats.json: {e}")
+        _stats["historial"] = _stats["historial"][:2000]
+        save_stats()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -237,9 +258,7 @@ def calcular_dims(calidad, dims):
         return None
     w, h = dims
     escala = calidad / h
-    w_out = max(2, int(w * escala) // 2 * 2)
-    h_out = max(2, int(h * escala) // 2 * 2)
-    return w_out, h_out
+    return max(2, int(w * escala) // 2 * 2), max(2, int(h * escala) // 2 * 2)
 
 
 def estimar_salida(size_orig, dur_seg, calidad):
@@ -263,7 +282,7 @@ def available_qualities(size, dur, dims):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  PROBES
+#  PROBES / VALIDACIÓN
 # ═══════════════════════════════════════════════════════════════
 def _probe_ffprobe(entrada):
     try:
@@ -284,10 +303,8 @@ def _probe_ffprobe(entrada):
 
 def _probe_ffmpeg(entrada):
     try:
-        r = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-i", entrada],
-            capture_output=True, text=True, timeout=15,
-        )
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-i", entrada],
+                           capture_output=True, text=True, timeout=15)
         m = re.search(r"(\d{2,5})x(\d{2,5})", r.stderr)
         if m:
             w, h = int(m.group(1)), int(m.group(2))
@@ -330,9 +347,8 @@ def validar_video(path):
         if dur <= 0:
             return False
         with open(path, "rb") as f:
-            head = f.read(1024 * 1024)
-        if b"moov" not in head:
-            return False
+            if b"moov" not in f.read(1024 * 1024):
+                return False
         return True
     except Exception:
         return False
@@ -343,14 +359,10 @@ async def remux_seguro(entrada, salida):
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-nostdin", "-hide_banner",
-            "-i", entrada,
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-c", "copy",
-            "-movflags", "+faststart",
-            "-max_muxing_queue_size", "4096",
-            tmp,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            "-i", entrada, "-map", "0:v:0", "-map", "0:a:0?",
+            "-c", "copy", "-movflags", "+faststart",
+            "-max_muxing_queue_size", "4096", tmp,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
         await proc.wait()
         if proc.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
@@ -368,14 +380,15 @@ async def remux_seguro(entrada, salida):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  COLA GLOBAL EN TIEMPO REAL
+#  COLA GLOBAL CON AUTO-REFRESH
 # ═══════════════════════════════════════════════════════════════
 class ColaGlobal:
     def __init__(self):
         self.lock = asyncio.Lock()
-        self.items = []          # [{user_id, chat_id, name, calidad, size, dato, event, added_at}]
+        self.items = []
         self.procesando = None
-        self.observers = {}      # (chat_id, msg_id) -> event  (vistas "cola" abiertas)
+        self.observers = {}
+        self._refresh_tasks = {}
 
     async def posicion(self, user_id):
         async with self.lock:
@@ -394,26 +407,9 @@ class ColaGlobal:
             self.items.append(item)
         await self._broadcast()
 
-    async def cancelar(self, user_id):
-        async with self.lock:
-            self.items = [i for i in self.items if i["user_id"] != user_id]
-        await self._broadcast()
-
     async def cancelar_silencioso(self, user_id):
         async with self.lock:
-            removed = None
-            new_items = []
-            for it in self.items:
-                if it["user_id"] == user_id:
-                    removed = it
-                else:
-                    new_items.append(it)
-            self.items = new_items
-        if removed and removed.get("event"):
-            try:
-                await removed["event"].delete()
-            except Exception:
-                pass
+            self.items = [i for i in self.items if i["user_id"] != user_id]
         await self._broadcast()
 
     async def pop_next(self):
@@ -432,9 +428,51 @@ class ColaGlobal:
 
     def add_observer(self, chat_id, msg_id, event):
         self.observers[(chat_id, msg_id)] = event
+        viejo = self._refresh_tasks.pop((chat_id, msg_id), None)
+        if viejo:
+            viejo.cancel()
+        self._refresh_tasks[(chat_id, msg_id)] = asyncio.create_task(
+            self._auto_refresh(chat_id, msg_id)
+        )
 
     def remove_observer(self, chat_id, msg_id):
         self.observers.pop((chat_id, msg_id), None)
+        t = self._refresh_tasks.pop((chat_id, msg_id), None)
+        if t:
+            t.cancel()
+
+    async def _auto_refresh(self, chat_id, msg_id):
+        ultimo_texto = None
+        fallos = 0
+        inicio = time.time()
+        try:
+            while (chat_id, msg_id) in self.observers:
+                await asyncio.sleep(4)
+                if time.time() - inicio > 1800:  # 30 min máximo
+                    break
+                ev = self.observers.get((chat_id, msg_id))
+                if not ev:
+                    break
+                items_snap, proc = await self.snapshot()
+                texto = self._texto_cola(items_snap, proc)
+                if texto == ultimo_texto:
+                    continue
+                try:
+                    await ev.edit(
+                        texto,
+                        buttons=[[Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
+                        parse_mode="html",
+                    )
+                    ultimo_texto = texto
+                    fallos = 0
+                except Exception:
+                    fallos += 1
+                    if fallos >= 3:
+                        break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._refresh_tasks.pop((chat_id, msg_id), None)
 
     async def snapshot(self):
         async with self.lock:
@@ -450,7 +488,7 @@ class ColaGlobal:
             ev = it.get("event")
             if ev:
                 tasks.append(self._render_pos(ev, it, i + 1 + offset, total))
-        for key, ev in obs_snap.items():
+        for _, ev in obs_snap.items():
             tasks.append(self._render_cola(ev))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -477,7 +515,7 @@ class ColaGlobal:
         try:
             await event.edit(
                 self._texto_cola(items_snap, proc),
-                buttons=[[Button.inline("🔙 ᴠᴏʟᴠᴇʀ", b"menu")]],
+                buttons=[[Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
                 parse_mode="html",
             )
         except Exception:
@@ -487,6 +525,7 @@ class ColaGlobal:
         if not items_snap and not proc:
             return card("⏳ ᴄᴏʟᴀ", [
                 "No hay operaciones en curso.",
+                "🔄 Se actualiza sola cada 4s.",
                 "",
                 CREATOR_TAG,
             ])
@@ -504,7 +543,7 @@ class ColaGlobal:
                 nm = it.get("name") or str(it.get("user_id"))
                 lineas.append(f"#{i} {nm} · {it['calidad']}ᴘ")
                 lineas.append(f"   ⏱ hace {hace(int(ahora - it['added_at']))}")
-        lineas += ["", CREATOR_TAG]
+        lineas += ["", "🔄 Auto-actualización activa", CREATOR_TAG]
         return card("⏳ ᴄᴏʟᴀ", lineas)
 
 
@@ -512,18 +551,123 @@ cola = ColaGlobal()
 
 
 # ═══════════════════════════════════════════════════════════════
-#  COMPRESIÓN
+#  JOB / RENDER DE PROGRESO
 # ═══════════════════════════════════════════════════════════════
-async def comprimir(entrada, salida, calidad, dims, event):
-    if not os.path.exists(entrada):
-        raise FileNotFoundError(f"El archivo no existe: {entrada}")
+class Job:
+    def __init__(self, item):
+        self.item = item
+        self.user_id = item["user_id"]
+        self.chat_id = item["chat_id"]
+        self.name = item["name"]
+        self.size = item["size"]
+        self.calidad = item["calidad"]
+        self.paused = False
+        self.cancelled = False
+        self.pause_evt = asyncio.Event()
+        self.pause_evt.set()
+        self.ffmpeg_proc = None
+        self.stage = "descargando"
+        self.msg = None
+        self.stats = {"pct": 0, "done": 0, "total": self.size,
+                      "speed": 0, "eta": 0, "br": 0, "done_bytes": 0}
 
+
+current_job: Job = None
+
+
+async def _render_progress(job: Job):
+    if job.stage == "descargando":
+        s = job.stats
+        title = "⏸ ᴘᴀᴜꜱᴀᴅᴏ" if job.paused else "📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ"
+        lineas = [
+            f"📁 {{mono:{job.name}}}",
+            "",
+            f"{{mono:{barra(s.get('pct', 0))}}}  {s.get('pct', 0):.1f}%",
+            "",
+            f"📊 {fmt_size(s.get('done', 0))}/{fmt_size(s.get('total', 0))}",
+            f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
+        ]
+        if job.paused:
+            lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ ᴘᴏʀ ᴇʟ ᴜꜱᴜᴀʀɪᴏ")
+        lineas += ["", CREATOR_TAG]
+        buttons = (
+            [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"),
+              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+            if job.paused else
+            [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
+              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+        )
+        try:
+            await job.msg.edit(card(title, lineas), parse_mode="html", buttons=buttons)
+        except Exception:
+            pass
+
+    elif job.stage == "comprimiendo":
+        s = job.stats
+        title = "⏸ ᴘᴀᴜꜱᴀᴅᴏ" if job.paused else f"⚙️ COMPRIMIENDO A {job.calidad}P"
+        lineas = [
+            f"📁 {{mono:{job.name}}}",
+            f"🎚 Bitrate: {s.get('br', 0)}kbps",
+            f"{{mono:{barra(s.get('pct', 0))}}}  {s.get('pct', 0):.1f}%",
+            "",
+            f"📦 {fmt_size(s.get('done_bytes', 0))}/{fmt_size(job.size)}",
+            f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
+        ]
+        if job.paused:
+            lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ ᴘᴏʀ ᴇʟ ᴜꜱᴜᴀʀɪᴏ")
+        lineas += ["", CREATOR_TAG]
+        buttons = (
+            [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"),
+              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+            if job.paused else
+            [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
+              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+        )
+        try:
+            await job.msg.edit(card(title, lineas), parse_mode="html", buttons=buttons)
+        except Exception:
+            pass
+
+
+# ═══════════════════════════════════════════════════════════════
+#  DESCARGA / COMPRESIÓN CON PAUSA
+# ═══════════════════════════════════════════════════════════════
+async def descargar_con_pausa(job: Job, message, path):
+    total = message.file.size or 0
+    done = 0
+    inicio = time.time()
+    ultimo = [0.0]
+    with open(path, "wb") as f:
+        async for chunk in bot.iter_download(message.media):
+            await job.pause_evt.wait()
+            if job.cancelled:
+                raise asyncio.CancelledError()
+            f.write(chunk)
+            done += len(chunk)
+            now = time.time()
+            if now - ultimo[0] >= 1.0 or done == total:
+                ultimo[0] = now
+                pct = done / total * 100 if total else 0
+                elapsed = max(0.001, now - inicio)
+                speed = done / elapsed / 1024 / 1024
+                remaining = max(0, total - done)
+                eta = int(remaining / (done / elapsed)) if done > 0 else 0
+                job.stats = {"pct": pct, "done": done, "total": total,
+                             "speed": speed, "eta": eta}
+                if not job.paused:
+                    await _render_progress(job)
+
+
+async def comprimir(job: Job, entrada, salida, calidad, dims):
     dims_out = calcular_dims(calidad, dims)
     size_in = os.path.getsize(entrada)
     dur_total = duracion_video(entrada)
     intentos = INTENTOS.get(calidad, INTENTOS[480])
 
     for i, (br, preset, br_a, mono) in enumerate(intentos):
+        if job.cancelled:
+            raise asyncio.CancelledError()
+
         cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-i", entrada]
         if dims_out:
             cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}:flags=bicubic"]
@@ -535,8 +679,7 @@ async def comprimir(entrada, salida, calidad, dims, event):
             "-maxrate", f"{int(br * 1.3)}k",
             "-bufsize", f"{br * 2}k",
             "-pix_fmt", "yuv420p", "-profile:v", "main",
-            "-fflags", "+genpts",
-            "-avoid_negative_ts", "make_zero",
+            "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
             "-threads", "0",
             "-c:a", "aac", "-b:a", f"{br_a}k",
         ]
@@ -545,14 +688,13 @@ async def comprimir(entrada, salida, calidad, dims, event):
         cmd += ["-movflags", "+faststart", "-max_muxing_queue_size", "4096", salida]
 
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )
+        job.ffmpeg_proc = proc
         inicio = time.time()
         ultimo = [0.0]
 
-        async def lector(i_val=i, br_val=br, preset_val=preset):
+        async def lector():
             async for linea in proc.stderr:
                 t = linea.decode(errors="ignore").strip()
                 if not t.startswith("out_time_ms="):
@@ -565,37 +707,23 @@ async def comprimir(entrada, salida, calidad, dims, event):
                 if dur_total > 0 and now - ultimo[0] >= 1.0:
                     ultimo[0] = now
                     pct = min(100.0, (ms / 1_000_000) / dur_total * 100)
-                    etiqueta = (
-                        f"⚙️ COMPRIMIENDO A {calidad}P" if i_val == 0
-                        else f"🔁 APRETANDO MÁS ({i_val + 1}/{len(intentos)})"
-                    )
                     elapsed = max(0.001, now - inicio)
                     bytes_proc = size_in * (pct / 100)
-                    vel_mbps = bytes_proc / 1024 / 1024 / elapsed
+                    speed = bytes_proc / 1024 / 1024 / elapsed
                     restante = size_in - bytes_proc
-                    eta_seg = int(restante / (bytes_proc / elapsed)) if bytes_proc > 0 else 0
-                    try:
-                        await event.edit(
-                            card(etiqueta, [
-                                f"🎚 Bitrate: {br_val}kbps",
-                                f"🎛 Preset: {preset_val}",
-                                f"{{mono:{barra(pct)}}}  {pct:.1f}%",
-                                "",
-                                f"📊 Porcentaje: {pct:.2f}%",
-                                f"📦 Procesado: {fmt_size(bytes_proc)}/{fmt_size(size_in)}",
-                                f"⚡ Velocidad: {vel_mbps:.2f} MB/s",
-                                f"⏱ ETA: {eta_seg}s",
-                                "",
-                                CREATOR_TAG,
-                            ]),
-                            parse_mode="html",
-                        )
-                    except Exception:
-                        pass
+                    eta = int(restante / (bytes_proc / elapsed)) if bytes_proc > 0 else 0
+                    job.stats = {"pct": pct, "done_bytes": bytes_proc, "br": br,
+                                 "speed": speed, "eta": eta}
+                    if not job.paused:
+                        await _render_progress(job)
 
-        reader_task = asyncio.create_task(lector())
+        reader = asyncio.create_task(lector())
         await proc.wait()
-        await reader_task
+        await reader
+        job.ffmpeg_proc = None
+
+        if job.cancelled:
+            raise asyncio.CancelledError()
 
         if proc.returncode != 0:
             if i == len(intentos) - 1:
@@ -622,16 +750,32 @@ async def comprimir(entrada, salida, calidad, dims, event):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  EJECUCIÓN DE UN ITEM DE LA COLA
+#  EJECUCIÓN DE UN ITEM
 # ═══════════════════════════════════════════════════════════════
-async def ejecutar_item(item):
-    event = item["event"]
+async def ejecutar_item(job: Job):
+    item = job.item
     dato = item["dato"]
-    calidad = item["calidad"]
-    nombre = dato["name"]
-    size = dato["size"]
-    user_id = item["user_id"]
-    chat_id = item["chat_id"]
+    calidad = job.calidad
+    nombre = job.name
+    size = job.size
+    user_id = job.user_id
+    chat_id = job.chat_id
+
+    job.msg = await bot.send_message(
+        chat_id,
+        card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
+            f"📁 {{mono:{nombre}}}",
+            f"📦 {fmt_size(size)}",
+            f"{{mono:{barra(0)}}}  0%",
+            "",
+            "🎛 Pausa o cancela con los botones.",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+        buttons=[[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
+                  Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]],
+    )
 
     carpeta = os.path.abspath(f"descargas_{user_id}_{int(time.time())}")
     os.makedirs(carpeta, exist_ok=True)
@@ -641,141 +785,108 @@ async def ejecutar_item(item):
     dato["entrada"] = entrada
 
     try:
-        await event.edit(
-            card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
-                f"📁 {{mono:{nombre}}}",
-                f"📦 {fmt_size(size)}",
-                f"{{mono:{barra(0)}}}  0%",
-                "",
-                f"⚙️ Eres el siguiente (#1) · procesando…",
-                "",
-                CREATOR_TAG,
-            ]),
-            parse_mode="html",
-        )
-    except Exception:
-        pass
-
-    inicio = time.time()
-    last_update = [0.0]
-
-    async def cb(current, total):
-        now = time.time()
-        if now - last_update[0] < 1.0 and current < total:
-            return
-        last_update[0] = now
-        pct = current / total * 100 if total else 0
-        elapsed = max(0.001, now - inicio)
-        speed_bps = current / elapsed
-        speed_mbps = speed_bps / 1024 / 1024
-        remaining = max(0, (total or 0) - current)
-        eta = int(remaining / speed_bps) if speed_bps > 0 else 0
+        await descargar_con_pausa(job, item["msg"], entrada)
+    except asyncio.CancelledError:
+        shutil.rmtree(carpeta, ignore_errors=True)
         try:
-            await event.edit(
-                card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
-                    f"📁 {{mono:{nombre}}}",
-                    "",
-                    f"{{mono:{barra(pct)}}}  {pct:.1f}%",
-                    "",
-                    f"📊 Procesado: {fmt_size(current)}/{fmt_size(total)}",
-                    f"⚡ Velocidad: {speed_mbps:.2f} MB/s",
-                    f"⏱ ETA: {eta}s",
-                    "",
-                    CREATOR_TAG,
-                ]),
-                parse_mode="html",
-            )
+            await job.msg.edit(card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ",
+                ["Descarga cancelada.", "", CREATOR_TAG]), parse_mode="html")
         except Exception:
             pass
-
-    try:
-        ruta_descargada = await bot.download_media(dato["msg"], file=entrada, progress_callback=cb)
-        if not ruta_descargada or not os.path.exists(ruta_descargada):
-            raise Exception("La descarga falló o el archivo no se encontró.")
-        entrada = ruta_descargada
+        return
     except Exception as e:
         log.exception("descarga")
         shutil.rmtree(carpeta, ignore_errors=True)
         try:
-            await event.edit(f"❌ Error al descargar: {e}", parse_mode="html")
+            await job.msg.edit(f"❌ Error al descargar: {e}", parse_mode="html")
         except Exception:
             pass
         return
 
+    if job.cancelled:
+        shutil.rmtree(carpeta, ignore_errors=True)
+        return
+
+    job.stage = "comprimiendo"
+    job.stats = {"pct": 0, "done_bytes": 0, "br": 0, "speed": 0, "eta": 0}
     if not dato.get("dims"):
         dato["dims"] = await asyncio.to_thread(obtener_dimensiones, entrada)
 
     salida = os.path.join(carpeta, f"video_{calidad}p.mp4")
     try:
-        size_out, br_final = await comprimir(entrada, salida, calidad, dato["dims"], event)
+        size_out, br_final = await comprimir(job, entrada, salida, calidad, dato["dims"])
+    except asyncio.CancelledError:
+        shutil.rmtree(carpeta, ignore_errors=True)
+        try:
+            await job.msg.edit(card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ",
+                ["Compresión cancelada.", "", CREATOR_TAG]), parse_mode="html")
+        except Exception:
+            pass
+        return
     except Exception as e:
         log.exception("compresión")
         shutil.rmtree(carpeta, ignore_errors=True)
         try:
-            await event.edit(f"❌ Error al comprimir: {e}", parse_mode="html")
+            await job.msg.edit(f"❌ Error al comprimir: {e}", parse_mode="html")
         except Exception:
             pass
         return
 
     if not validar_video(salida):
-        log.error("Archivo final inválido, abortando envío")
         shutil.rmtree(carpeta, ignore_errors=True)
         try:
-            await event.edit(
-                card("❌ ᴇʀʀᴏʀ", [
-                    "El video comprimido no es válido.",
-                    "Prueba con otra calidad.",
-                    "",
-                    CREATOR_TAG,
-                ]),
-                parse_mode="html",
-            )
+            await job.msg.edit(card("❌ ᴇʀʀᴏʀ",
+                ["Video comprimido inválido.", "", CREATOR_TAG]), parse_mode="html")
         except Exception:
             pass
         return
 
+    red = int((1 - size_out / size) * 100) if size else 0
+    tendencia = f"📉 -{red}%" if red > 0 else f"📈 +{abs(red)}%"
+    caption = card("✅ ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀɪᴍɪᴅᴏ", [
+        f"📁 {{mono:{nombre}}}",
+        f"🎯 Calidad: {calidad}ᴘ · {br_final}kbps",
+        f"📦 {fmt_size(size)} → {fmt_size(size_out)}",
+        f"📊 {tendencia}",
+        "",
+        CREATOR_TAG,
+    ])
+
     try:
-        red = int((1 - size_out / size) * 100) if size else 0
-        tendencia = f"📉 -{red}%" if red > 0 else f"📈 +{abs(red)}%"
-        nota = "" if red > 0 else "\n⚠️ El archivo quedó más grande."
-        caption = card("✅ ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀɪᴍɪᴅᴏ", [
-            f"🎯 Calidad: {calidad}ᴘ · {br_final}kbps",
-            f"📦 Original: {fmt_size(size)}",
-            f"📦 Comprimido: {fmt_size(size_out)}",
-            f"📊 {tendencia}{nota}",
-            "",
-            CREATOR_TAG,
-        ])
-        await bot.send_file(
-            chat_id, salida,
-            caption=caption,
-            parse_mode="html",
-            supports_streaming=True,
-        )
+        sent = await bot.send_file(chat_id, salida, caption=caption,
+                                    parse_mode="html", supports_streaming=True)
         try:
-            await event.delete()
+            await job.msg.delete()
         except Exception:
             pass
     except Exception as e:
         log.exception("envío")
         try:
-            await event.edit(f"❌ Error al enviar: {e}", parse_mode="html")
+            await job.msg.edit(f"❌ Error al enviar: {e}", parse_mode="html")
         except Exception:
             pass
-    finally:
         shutil.rmtree(carpeta, ignore_errors=True)
-        videos.pop((chat_id, user_id), None)
-        # Registrar uso
-        try:
-            sender = await event.get_sender()
-            nm = (getattr(sender, "first_name", "") or "") if sender else ""
-            un = getattr(sender, "username", "") if sender else ""
-            await registrar_uso(user_id, nm, un or "", size, size_out, calidad)
-        except Exception:
-            pass
+        return
+
+    try:
+        sender = await bot.get_entity(user_id)
+        nm = getattr(sender, "first_name", "") or ""
+        un = getattr(sender, "username", "") or ""
+    except Exception:
+        nm, un = "", ""
+
+    await registrar_uso(
+        user_id, nm, un, size, size_out, calidad,
+        chat_id=chat_id, msg_id=sent.id, filename=nombre,
+    )
+    shutil.rmtree(carpeta, ignore_errors=True)
 
 
+# ═══════════════════════════════════════════════════════════════
+#  WORKER
+# ═══════════════════════════════════════════════════════════════
 async def worker_cola():
+    global current_job
     log.info("▶️ Worker de cola iniciado")
     while True:
         try:
@@ -783,18 +894,22 @@ async def worker_cola():
             if item is None:
                 await asyncio.sleep(0.5)
                 continue
+            current_job = Job(item)
             try:
-                await ejecutar_item(item)
+                await ejecutar_item(current_job)
+            except asyncio.CancelledError:
+                pass
             except Exception as e:
                 log.exception("worker job")
                 try:
-                    await item["event"].edit(f"❌ Error: {e}", parse_mode="html")
+                    if current_job and current_job.msg:
+                        await current_job.msg.edit(f"❌ Error: {e}", parse_mode="html")
                 except Exception:
                     pass
             finally:
+                current_job = None
                 await cola.terminar()
         except asyncio.CancelledError:
-            log.info("Worker cancelado")
             break
         except Exception:
             log.exception("worker loop")
@@ -802,119 +917,97 @@ async def worker_cola():
 
 
 # ═══════════════════════════════════════════════════════════════
-#  BOTONES
+#  BROADCAST HELPER
 # ═══════════════════════════════════════════════════════════════
-def boton_menu():
-    return [[Button.inline("📊 ᴍᴇɴᴜ", b"menu")]]
-
-
-def botones_volver():
-    return [[Button.inline("🔙 ᴠᴏʟᴠᴇʀ", b"menu")]]
+async def broadcast_all(texto, botones=None):
+    users = list(_stats["users"].keys())
+    enviados, fallidos = 0, 0
+    for u in users:
+        try:
+            await bot.send_message(int(u), texto, parse_mode="html", buttons=botones)
+            enviados += 1
+        except Exception:
+            fallidos += 1
+        await asyncio.sleep(0.05)
+    return enviados, fallidos
 
 
 # ═══════════════════════════════════════════════════════════════
-#  HANDLERS
+#  TECLADO FIJO
+# ═══════════════════════════════════════════════════════════════
+KB_TEXTS = {"📊 Top", "📜 Historial", "⏳ Cola", "📤 Enviar video"}
+
+
+def main_kb():
+    return ReplyKeyboardMarkup([
+        [KeyboardButton("📊 Top"), KeyboardButton("📜 Historial")],
+        [KeyboardButton("⏳ Cola"), KeyboardButton("📤 Enviar video")],
+    ], resize=True, persistent=True)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  /start
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True, pattern=r"^/start"))
 async def cmd_start(event):
+    if en_mantenimiento() and not es_admin(event.sender_id):
+        await event.respond(
+            card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
+                "El bot está en mantenimiento.",
+                "Por ahora vuelve más tarde.",
+                "",
+                "🔔 Se te avisará cuando esté listo.",
+                "",
+                CREATOR_TAG,
+            ]),
+            parse_mode="html",
+        )
+        return
     texto = card("🎬 ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀᴇꜱꜱᴏʀ", [
         "👋 ¡Hola! Envíame un video y",
         "te lo exprimo al máximo. 🔥",
         "",
-        "🎯 Calidades disponibles:",
-        "• 📱 360p — máxima compresión",
-        "• 📺 480p — balance",
-        "• 💻 720p — HD",
-        "• 🖥 1080p — Full HD",
-        "",
         "📤 Envía el video para empezar.",
-        "📊 O abre el menú para más.",
+        "🎛 Usa los botones de abajo.",
         "",
         CREATOR_TAG,
     ])
-    await event.respond(texto, parse_mode="html", buttons=boton_menu())
+    await event.respond(texto, parse_mode="html", buttons=main_kb())
 
 
-@bot.on(events.CallbackQuery(pattern=rb"^menu$"))
-async def cb_menu(event):
-    cola.remove_observer(event.chat_id, event.msg_id)
-    es_admin = event.sender_id == ADMIN_ID
-    pos, total = await cola.posicion(event.sender_id)
-    procesando = await cola.esta_procesando(event.sender_id)
-
-    botones = []
-    if procesando:
-        botones.append([Button.inline("⚙️ ᴛᴜ ᴠɪᴅᴇᴏ ꜱᴇ ᴘʀᴏᴄᴇꜱᴀ", b"noop")])
-    elif pos:
-        botones.append([Button.inline(f"📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ (#{pos}/{total})", b"mipos")])
-
-    botones.append([Button.inline("📊 ᴛᴏᴘ ᴜꜱᴏ", b"top"),
-                    Button.inline("📜 ʜɪꜱᴛᴏʀɪᴀʟ", b"hist")])
-    botones.append([Button.inline("⏳ ᴄᴏʟᴀ (ᴛɪᴇᴍᴘᴏ ʀᴇᴀʟ)", b"cola")])
-    if es_admin:
-        botones.append([Button.inline("🛡 ᴀᴅᴍɪɴ", b"admin")])
-    botones.append([Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")])
-
-    lineas = [
-        "💡 Elige una opción:",
-        "",
-        "📊 ᴛᴏᴘ — quién más sube",
-        "📜 ʜɪꜱᴛᴏʀɪᴀʟ — tus compresiones",
-        "⏳ ᴄᴏʟᴀ — operaciones en vivo",
-    ]
-    if es_admin:
-        lineas.append("🛡 ᴀᴅᴍɪɴ — solo dueño")
-    lineas += ["", CREATOR_TAG]
-
-    await event.answer()
-    await event.edit(
-        card("📋 ᴍᴇɴᴜ ᴘʀɪɴᴄɪᴘᴀʟ", lineas),
-        buttons=botones, parse_mode="html",
+# ═══════════════════════════════════════════════════════════════
+#  BOTONES DEL TECLADO
+# ═══════════════════════════════════════════════════════════════
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.raw_text == "📤 Enviar video"))
+async def kb_enviar(event):
+    if en_mantenimiento() and not es_admin(event.sender_id):
+        await event.respond(
+            card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
+                "El bot está en mantenimiento.",
+                "Por ahora vuelve más tarde.",
+                "",
+                "🔔 Se te avisará cuando esté listo.",
+                "",
+                CREATOR_TAG,
+            ]),
+            parse_mode="html",
+        )
+        return
+    await event.respond(
+        card("📹 ᴇɴᴠɪᴀ ᴜɴ ᴠɪᴅᴇᴏ", [
+            "Envíame un video (como archivo o video).",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+        buttons=main_kb(),
     )
 
 
-@bot.on(events.CallbackQuery(pattern=rb"^noop$"))
-async def cb_noop(event):
-    await event.answer()
-
-
-@bot.on(events.CallbackQuery(pattern=rb"^mipos$"))
-async def cb_mipos(event):
-    cola.remove_observer(event.chat_id, event.msg_id)
-    if await cola.esta_procesando(event.sender_id):
-        texto = card("📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ", [
-            "⚙️ Tu video se está procesando.",
-            "",
-            "Cuando termine te envío el resultado.",
-            "",
-            CREATOR_TAG,
-        ])
-    else:
-        pos, total = await cola.posicion(event.sender_id)
-        if pos is None:
-            texto = card("📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ", [
-                "No estás en la cola.",
-                "",
-                "Envía un video para empezar.",
-                "",
-                CREATOR_TAG,
-            ])
-        else:
-            texto = card("📍 ᴛᴜ ᴘᴏꜱɪᴄɪóɴ", [
-                f"Estás en la posición #{pos}",
-                f"de {total} en total.",
-                "",
-                "🔄 Se actualiza en tiempo real.",
-                "",
-                CREATOR_TAG,
-            ])
-    await event.answer()
-    await event.edit(texto, buttons=botones_volver(), parse_mode="html")
-
-
-@bot.on(events.CallbackQuery(pattern=rb"^top$"))
-async def cb_top(event):
-    cola.remove_observer(event.chat_id, event.msg_id)
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.raw_text == "📊 Top"))
+async def kb_top(event):
     users = list(_stats["users"].values())
     if not users:
         texto = card("📊 ᴛᴏᴘ ᴜꜱᴏ", [
@@ -930,74 +1023,119 @@ async def cb_top(event):
             lineas.append(f"   📦 {fmt_size(u.get('total_original', 0))} · {u.get('count', 0)}×")
         lineas += ["", CREATOR_TAG]
         texto = card("📊 ᴛᴏᴘ ᴜꜱᴏ", lineas)
-    await event.answer()
-    await event.edit(texto, buttons=botones_volver(), parse_mode="html")
+    await event.respond(texto, parse_mode="html", buttons=main_kb())
 
 
-@bot.on(events.CallbackQuery(pattern=rb"^hist$"))
-async def cb_hist(event):
-    cola.remove_observer(event.chat_id, event.msg_id)
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.raw_text == "📜 Historial"))
+async def kb_hist(event):
     uid = event.sender_id
-    if ADMIN_ID and uid == ADMIN_ID:
-        items = _stats["historial"][:15]
+    if es_admin(uid):
+        items = _stats["historial"][:12]
         titulo = "📜 ʜɪꜱᴛᴏʀɪᴀʟ ɢʟᴏʙᴀʟ"
         ver_todos = True
     else:
-        items = [h for h in _stats["historial"] if h.get("user_id") == uid][:15]
+        items = [h for h in _stats["historial"] if h.get("user_id") == uid][:12]
         titulo = "📜 ᴛᴜ ʜɪꜱᴛᴏʀɪᴀʟ"
         ver_todos = False
+
     if not items:
-        texto = card(titulo, ["Sin compresiones registradas.", "", CREATOR_TAG])
-    else:
-        lineas = []
-        for h in items:
-            fecha = time.strftime("%d/%m %H:%M", time.localtime(h["ts"]))
-            lineas.append(f"• {fecha} · {h['calidad']}ᴘ")
-            lineas.append(f"   {fmt_size(h['original'])} → {fmt_size(h['comprimido'])}")
-            if ver_todos:
-                nm = h.get("name") or h.get("username") or str(h.get("user_id"))
-                lineas.append(f"   👤 {nm}")
-        lineas += ["", CREATOR_TAG]
-        texto = card(titulo, lineas)
-    await event.answer()
-    await event.edit(texto, buttons=botones_volver(), parse_mode="html")
-
-
-@bot.on(events.CallbackQuery(pattern=rb"^cola$"))
-async def cb_cola(event):
-    # Registra esta vista como observador → se refresca sola en tiempo real
-    cola.add_observer(event.chat_id, event.msg_id, event)
-    items_snap, proc = await cola.snapshot()
-    await event.answer()
-    await event.edit(
-        cola._texto_cola(items_snap, proc),
-        buttons=[[Button.inline("🔙 ᴠᴏʟᴠᴇʀ", b"menu")]],
-        parse_mode="html",
-    )
-
-
-@bot.on(events.CallbackQuery(pattern=rb"^admin$"))
-async def cb_admin(event):
-    cola.remove_observer(event.chat_id, event.msg_id)
-    if not ADMIN_ID or event.sender_id != ADMIN_ID:
-        await event.answer("Solo el administrador.", alert=True)
+        await event.respond(
+            card(titulo, ["Sin compresiones registradas.", "", CREATOR_TAG]),
+            parse_mode="html", buttons=main_kb(),
+        )
         return
-    await event.answer()
-    await event.edit(
-        card("🛡 ᴍᴇɴᴜ ᴀᴅᴍɪɴ", [
-            "Panel del dueño.",
-            "",
-            "🚧 En construcción.",
-            "Próximamente: ban, broadcast,",
-            "estadísticas globales, etc.",
-            "",
-            CREATOR_TAG,
-        ]),
-        buttons=botones_volver(),
+
+    lineas = [f"📁 {len(items)} entradas · toca para reenviar", ""]
+    botones = []
+    for h in items:
+        fecha = time.strftime("%d/%m %H:%M", time.localtime(h["ts"]))
+        nm = (h.get("filename") or "video")[:28]
+        label = f"🎬 {nm} · {fmt_size(h['comprimido'])} · {h['calidad']}ᴘ · {fecha}"
+        if ver_todos:
+            who = h.get("name") or h.get("username") or str(h.get("user_id"))
+            label = f"👤{who[:12]} · {nm}"
+        if h.get("msg_id"):
+            botones.append([Button.inline(label, f"hist_item:{h['msg_id']}:{h.get('chat_id', 0)}".encode())])
+    botones.append([Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")])
+
+    await event.respond(card(titulo, lineas), parse_mode="html", buttons=botones)
+
+
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.raw_text == "⏳ Cola"))
+async def kb_cola(event):
+    items_snap, proc = await cola.snapshot()
+    msg = await event.respond(
+        cola._texto_cola(items_snap, proc),
+        buttons=[[Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
         parse_mode="html",
     )
+    cola.add_observer(event.chat_id, msg.id, msg)
 
 
+# ═══════════════════════════════════════════════════════════════
+#  CALLBACKS: PAUSA / RESUME / CANCEL
+# ═══════════════════════════════════════════════════════════════
+@bot.on(events.CallbackQuery(pattern=rb"^job_pause$"))
+async def cb_job_pause(event):
+    job = current_job
+    if not job or job.user_id != event.sender_id:
+        await event.answer("No es tu trabajo", alert=True)
+        return
+    if job.paused:
+        await event.answer("Ya está pausado")
+        return
+    job.paused = True
+    job.pause_evt.clear()
+    if job.stage == "comprimiendo" and job.ffmpeg_proc:
+        try:
+            job.ffmpeg_proc.send_signal(signal.SIGSTOP)
+        except Exception as e:
+            log.warning(f"SIGSTOP: {e}")
+    await event.answer("⏸ Pausado")
+    await _render_progress(job)
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^job_resume$"))
+async def cb_job_resume(event):
+    job = current_job
+    if not job or job.user_id != event.sender_id:
+        await event.answer()
+        return
+    if not job.paused:
+        await event.answer("No está pausado")
+        return
+    job.paused = False
+    job.pause_evt.set()
+    if job.stage == "comprimiendo" and job.ffmpeg_proc:
+        try:
+            job.ffmpeg_proc.send_signal(signal.SIGCONT)
+        except Exception as e:
+            log.warning(f"SIGCONT: {e}")
+    await event.answer("▶️ Reanudado")
+    await _render_progress(job)
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^job_cancel$"))
+async def cb_job_cancel(event):
+    job = current_job
+    if not job or job.user_id != event.sender_id:
+        await event.answer()
+        return
+    job.cancelled = True
+    job.pause_evt.set()
+    if job.ffmpeg_proc:
+        try:
+            job.ffmpeg_proc.kill()
+        except Exception:
+            pass
+    await event.answer("❌ Cancelado")
+
+
+# ═══════════════════════════════════════════════════════════════
+#  CALLBACKS GENERALES
+# ═══════════════════════════════════════════════════════════════
 @bot.on(events.CallbackQuery(pattern=rb"^cerrar$"))
 async def cb_cerrar(event):
     cola.remove_observer(event.chat_id, event.msg_id)
@@ -1011,23 +1149,51 @@ async def cb_cerrar(event):
 @bot.on(events.CallbackQuery(pattern=rb"^cancel:queue$"))
 async def cb_cancel_queue(event):
     await event.answer()
-    await cola.cancelar(event.sender_id)
-    await event.edit(
-        card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ", [
-            "Saliste de la cola.",
-            "",
-            "Envía otro video o pulsa /start",
-            "para empezar de nuevo.",
-            "",
-            CREATOR_TAG,
-        ]),
-        buttons=boton_menu(),
-        parse_mode="html",
-    )
+    await cola.cancelar_silencioso(event.sender_id)
+    try:
+        await event.edit(
+            card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ", [
+                "Saliste de la cola.", "", "Envía otro video cuando quieras.", "", CREATOR_TAG,
+            ]),
+            parse_mode="html",
+        )
+    except Exception:
+        pass
 
 
-@bot.on(events.NewMessage(incoming=True, func=lambda e: e.message and e.message.file is not None))
+@bot.on(events.CallbackQuery(pattern=rb"^hist_item:(\d+):(-?\d+)$"))
+async def cb_hist_item(event):
+    m = re.match(rb"^hist_item:(\d+):(-?\d+)$", event.data)
+    msg_id = int(m.group(1))
+    chat_id = int(m.group(2)) or event.chat_id
+    try:
+        await bot.forward_messages(entity=event.chat_id, messages=msg_id, from_peer=chat_id)
+        await event.answer("✅ Video reenviado")
+    except Exception as e:
+        log.warning(f"forward hist falló: {e}")
+        await event.answer("❌ No se pudo reenviar (¿fue borrado?)", alert=True)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  RECEPCIÓN DE VIDEO
+# ═══════════════════════════════════════════════════════════════
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.message and e.message.file is not None))
 async def recibir(event):
+    if en_mantenimiento() and not es_admin(event.sender_id):
+        await event.respond(
+            card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
+                "El bot está en mantenimiento.",
+                "Por ahora vuelve más tarde.",
+                "",
+                "🔔 Se te avisará cuando esté listo.",
+                "",
+                CREATOR_TAG,
+            ]),
+            parse_mode="html",
+        )
+        return
+
     archivo = event.message.file
     mime = archivo.mime_type or ""
     nombre = archivo.name or "video.mp4"
@@ -1040,15 +1206,12 @@ async def recibir(event):
         await event.respond(
             card("⏳ ᴇꜱᴘᴇʀᴀ", [
                 "Tu video anterior se está procesando.",
-                "Espera a que termine y envía el nuevo.",
-                "",
-                CREATOR_TAG,
+                "Espera a que termine y envía el nuevo.", "", CREATOR_TAG,
             ]),
             parse_mode="html",
         )
         return
 
-    # Cancela silenciosamente cualquier trabajo en cola
     await cola.cancelar_silencioso(event.sender_id)
 
     key = (event.chat_id, event.sender_id)
@@ -1068,13 +1231,10 @@ async def recibir(event):
             card("⚠️ ᴠɪᴅᴇᴏ ʏᴀ ᴄᴏᴍᴘʀɪᴍɪᴅᴏ", [
                 "Este video ya está muy comprimido",
                 "o su resolución es muy baja.",
-                "",
-                "No se puede reducir más sin perder",
-                "calidad real. Envía otro video.",
-                "",
-                CREATOR_TAG,
+                "", "No se puede reducir más sin perder",
+                "calidad real. Envía otro video.", "", CREATOR_TAG,
             ]),
-            parse_mode="html",
+            parse_mode="html", buttons=main_kb(),
         )
         return
 
@@ -1101,8 +1261,7 @@ async def recibir(event):
     lineas.append("🎯 Elige la calidad. 360ᴘ = mínimo peso.")
     lineas.append(CREATOR_TAG)
 
-    botones = []
-    fila = []
+    botones, fila = [], []
     for q in disponibles:
         fila.append(Button.inline(labels[q], str(q).encode()))
         if len(fila) == 2:
@@ -1123,6 +1282,9 @@ async def recibir(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^(360|480|720|1080)$"))
 async def elegir(event):
+    if en_mantenimiento() and not es_admin(event.sender_id):
+        await event.answer("Mantenimiento activo.", alert=True)
+        return
     key = (event.chat_id, event.sender_id)
     dato = videos.get(key)
     if not dato:
@@ -1138,10 +1300,7 @@ async def elegir(event):
         await event.answer("Esta calidad no reduciría el tamaño.", alert=True)
         return
     red = int((1 - est / size) * 100) if size else 0
-    aviso = (
-        f"🔥 Reducción agresiva: -{red}%"
-        if red >= 70 else f"📉 Reducción estimada: -{red}%"
-    )
+    aviso = f"🔥 Reducción agresiva: -{red}%" if red >= 70 else f"📉 Reducción estimada: -{red}%"
     await event.answer()
     await event.edit(
         card("⚠️ ᴄᴏɴꜰɪʀᴍᴀʀ", [
@@ -1149,9 +1308,7 @@ async def elegir(event):
             f"📦 Original: {fmt_size(size)}",
             f"🎯 Calidad: {calidad}ᴘ",
             f"📉 Estimado: ~{fmt_size(est)}",
-            "",
-            aviso,
-            "",
+            "", aviso, "",
             f"✅ ¿Aceptar la compresión a {calidad}ᴘ?",
             CREATOR_TAG,
         ]),
@@ -1173,13 +1330,15 @@ async def cancelar(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^ok:(\d+)$"))
 async def aceptar(event):
+    if en_mantenimiento() and not es_admin(event.sender_id):
+        await event.answer("Mantenimiento activo.", alert=True)
+        return
     calidad = int(re.match(rb"^ok:(\d+)$", event.data).group(1))
     key = (event.chat_id, event.sender_id)
     dato = videos.get(key)
     if not dato:
         await event.answer("Sesión expirada.", alert=True)
         return
-
     if await cola.esta_procesando(event.sender_id):
         await event.answer("Tu video anterior aún se procesa.", alert=True)
         return
@@ -1187,16 +1346,13 @@ async def aceptar(event):
     if pos is not None:
         await event.answer("Ya tienes un video en cola.", alert=True)
         return
-
     size = dato["size"]
     est = estimar_salida(size, dato["dur"], calidad)
     if size and est >= size:
         await event.answer("Esta calidad no reduciría el tamaño.", alert=True)
         return
-
     await event.answer()
-
-    item = {
+    await cola.agregar({
         "user_id": event.sender_id,
         "chat_id": event.chat_id,
         "name": dato["name"],
@@ -1204,18 +1360,176 @@ async def aceptar(event):
         "size": size,
         "dato": dato,
         "event": event,
+        "msg": dato["msg"],
         "added_at": time.time(),
-    }
-    await cola.agregar(item)
+    })
 
 
-@bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.is_private and e.message and e.message.file is None
-    and not (e.raw_text or "").startswith("/")))
-async def texto(event):
+# ═══════════════════════════════════════════════════════════════
+#  ADMIN
+# ═══════════════════════════════════════════════════════════════
+admin_states = {}
+
+
+@bot.on(events.NewMessage(incoming=True, pattern=r"^/admin$"))
+async def cmd_admin(event):
+    if not es_admin(event.sender_id):
+        return
+    mant = en_mantenimiento()
     await event.respond(
-        card("📹 ᴇɴᴠɪᴀ ᴜɴ ᴠɪᴅᴇᴏ", [
-            "Envíame un video (como archivo o como video).",
+        card("🛡 ᴘᴀɴᴇʟ ᴀᴅᴍɪɴ", [
+            f"🔧 Mantenimiento: {'🟢 ACTIVO' if mant else '🔴 INACTIVO'}",
+            "",
+            "Elige una acción:",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+        buttons=[
+            [Button.inline(
+                "🔧 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ." if mant else "🔧 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ.",
+                b"adm_mant_toggle"
+            )],
+            [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
+             Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
+            [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
+             Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
+            [Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
+        ],
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_mant_toggle$"))
+async def cb_adm_mant(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    _stats["mantenimiento"] = not _stats.get("mantenimiento", False)
+    save_stats()
+    activo = _stats["mantenimiento"]
+    await event.answer("🔧 Mantenimiento ACTIVADO" if activo else "✅ Mantenimiento DESACTIVADO")
+
+    if activo:
+        msg_texto = card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ ᴀᴄᴛɪᴠᴀᴅᴏ", [
+            "El bot entra en mantenimiento.",
+            "",
+            "🚫 No se podrán enviar videos",
+            "por un rato.",
+            "",
+            "🔔 Se te avisará cuando vuelva.",
+            "",
+            CREATOR_TAG,
+        ])
+    else:
+        msg_texto = card("✅ ʙᴏᴛ ᴇɴ ʟíɴᴇᴀ", [
+            "¡El bot está en línea otra vez!",
+            "",
+            "Ya puedes usar el bot con normalidad.",
+            "",
+            "📤 Envía tu video cuando quieras.",
+            "",
+            CREATOR_TAG,
+        ])
+
+    await event.edit(
+        card("🛡 ᴘᴀɴᴇʟ ᴀᴅᴍɪɴ", [
+            f"🔧 Mantenimiento: {'🟢 ACTIVO' if activo else '🔴 INACTIVO'}",
+            "",
+            "📢 Enviando aviso a todos los usuarios…",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+        buttons=[
+            [Button.inline(
+                "🔧 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ." if activo else "🔧 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ.",
+                b"adm_mant_toggle"
+            )],
+            [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
+             Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
+            [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
+             Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
+            [Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
+        ],
+    )
+
+    async def avisar():
+        env, fall = await broadcast_all(msg_texto)
+        log.info(f"📢 Aviso mantenimiento: {env} ok, {fall} fallidos")
+
+    asyncio.create_task(avisar())
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_add$"))
+async def cb_adm_add(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    admin_states[event.sender_id] = {"action": "add_admin"}
+    await event.answer()
+    await event.edit(
+        card("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", [
+            "Envíame el ID numérico del nuevo admin.",
+            "Puedes obtenerlo con @userinfobot.",
+            "",
+            "Envía /cancelar para abortar.",
+            "", CREATOR_TAG,
+        ]),
+        parse_mode="html",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_del$"))
+async def cb_adm_del(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    admin_states[event.sender_id] = {"action": "del_admin"}
+    await event.answer()
+    await event.edit(
+        card("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", [
+            "Envíame el ID del admin a quitar.",
+            "", "Envía /cancelar para abortar.", "", CREATOR_TAG,
+        ]),
+        parse_mode="html",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_list$"))
+async def cb_adm_list(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    lineas = [f"👑 Dueño: {ADMIN_ID}" if ADMIN_ID else "👑 Dueño: (no configurado)", ""]
+    admins = _stats.get("admins", [])
+    if admins:
+        lineas.append(f"🛡 Admins ({len(admins)}):")
+        for a in admins:
+            lineas.append(f"• {a}")
+    else:
+        lineas.append("🛡 Sin admins adicionales.")
+    lineas += ["", CREATOR_TAG]
+    await event.answer()
+    await event.edit(card("📋 ᴀᴅᴍɪɴꜱ", lineas), parse_mode="html")
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_stats$"))
+async def cb_adm_stats(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    total_orig = sum(u.get("total_original", 0) for u in _stats["users"].values())
+    total_comp = sum(u.get("total_comprimido", 0) for u in _stats["users"].values())
+    total_ops = sum(u.get("count", 0) for u in _stats["users"].values())
+    await event.answer()
+    await event.edit(
+        card("📊 ꜱᴛᴀᴛꜱ ɢʟᴏʙᴀʟᴇꜱ", [
+            f"👥 Usuarios: {len(_stats['users'])}",
+            f"🛡 Admins: {len(_stats.get('admins', []))}",
+            f"⚙️ Operaciones: {total_ops}",
+            f"📦 Subido: {fmt_size(total_orig)}",
+            f"📉 Comprimido: {fmt_size(total_comp)}",
+            f"🔧 Mantenimiento: {'SÍ' if en_mantenimiento() else 'NO'}",
             "",
             CREATOR_TAG,
         ]),
@@ -1223,12 +1537,134 @@ async def texto(event):
     )
 
 
+@bot.on(events.CallbackQuery(pattern=rb"^adm_broadcast$"))
+async def cb_adm_broadcast(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    admin_states[event.sender_id] = {"action": "broadcast"}
+    await event.answer()
+    await event.edit(
+        card("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", [
+            "Envía el mensaje que se mandará a TODOS",
+            "los usuarios registrados.",
+            "",
+            "Puedes usar HTML básico (<b>, <i>, <code>).",
+            "Envía /cancelar para abortar.",
+            "", CREATOR_TAG,
+        ]),
+        parse_mode="html",
+    )
+
+
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.sender_id in admin_states))
+async def admin_state_input(event):
+    uid = event.sender_id
+    state = admin_states[uid]
+    action = state["action"]
+    text = (event.raw_text or "").strip()
+
+    if text == "/cancelar":
+        del admin_states[uid]
+        await event.respond("✅ Cancelado.", buttons=main_kb())
+        return
+
+    if action in ("add_admin", "del_admin"):
+        try:
+            new_id = int(text)
+        except ValueError:
+            await event.respond("❌ ID inválido. Envía solo números.")
+            return
+        admins = _stats.setdefault("admins", [])
+        if action == "add_admin":
+            if new_id == ADMIN_ID:
+                await event.respond("Ese ya es el dueño.")
+                del admin_states[uid]
+                return
+            if new_id in admins:
+                await event.respond("Ya es admin.")
+                del admin_states[uid]
+                return
+            admins.append(new_id)
+            save_stats()
+            await event.respond(f"✅ Admin agregado: {new_id}", buttons=main_kb())
+        else:
+            if new_id == ADMIN_ID:
+                await event.respond("No puedes quitar al dueño.")
+                del admin_states[uid]
+                return
+            if new_id not in admins:
+                await event.respond("Ese ID no es admin.")
+                del admin_states[uid]
+                return
+            admins.remove(new_id)
+            save_stats()
+            await event.respond(f"✅ Admin removido: {new_id}", buttons=main_kb())
+        del admin_states[uid]
+        return
+
+    if action == "broadcast":
+        del admin_states[uid]
+        status = await event.respond("📢 Enviando…")
+        env, fall = await broadcast_all(text)
+        try:
+            await status.edit(
+                card("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ ᴛᴇʀᴍɪɴᴀᴅᴏ", [
+                    f"✅ Enviados: {env}",
+                    f"❌ Fallidos: {fall}",
+                    "", CREATOR_TAG,
+                ]),
+                parse_mode="html",
+            )
+        except Exception:
+            pass
+        return
+
+
+# ═══════════════════════════════════════════════════════════════
+#  TEXTO LIBRE
+# ═══════════════════════════════════════════════════════════════
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.message and e.message.file is None
+    and e.raw_text and not e.raw_text.startswith("/")
+    and e.raw_text not in KB_TEXTS
+    and e.sender_id not in admin_states))
+async def texto(event):
+    if en_mantenimiento() and not es_admin(event.sender_id):
+        await event.respond(
+            card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
+                "El bot está en mantenimiento.",
+                "Por ahora vuelve más tarde.",
+                "",
+                "🔔 Se te avisará cuando esté listo.",
+                "",
+                CREATOR_TAG,
+            ]),
+            parse_mode="html",
+        )
+        return
+    await event.respond(
+        card("📹 ᴇɴᴠɪᴀ ᴜɴ ᴠɪᴅᴇᴏ", [
+            "Envíame un video (como archivo o video).",
+            "O usa los botones de abajo.",
+            "", CREATOR_TAG,
+        ]),
+        parse_mode="html", buttons=main_kb(),
+    )
+
+
+# ═══════════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════════
 async def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("Falta ffmpeg/ffprobe. Instálalos con: sudo apt install ffmpeg")
     await bot.start(bot_token=BOT_TOKEN)
     yo = await bot.get_me()
     log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
+    if not ADMIN_ID:
+        log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
     asyncio.create_task(worker_cola())
     await bot.run_until_disconnected()
 
