@@ -1,11 +1,13 @@
 """
 =============================================================================
    VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT
-   - Botones fijos abajo (Top · Historial · Cola · Enviar video)
+   - Botonera fija en small-caps (ᴛᴏᴘ · ʜɪꜱᴛᴏʀɪᴀʟ · ᴄᴏʟᴀ · ᴇɴᴠɪᴀʀ)
+   - Bienvenida con nombre e ID del usuario
    - Pausar/Reanudar/Cancelar en descarga y compresión
+   - Transición instantánea 100% descarga → 0% compresión
    - Historial con reenvío del video al tocar
-   - /admin: agregar/quitar admins, broadcast, stats, MANTENIMIENTO
-   - Cola con auto-refresh (se actualiza sola cada 4s)
+   - /admin: admins, broadcast, stats, MANTENIMIENTO
+   - Cola con auto-refresh (real, sin botón)
    - Creador: NIURCA
 =============================================================================
 """
@@ -85,6 +87,26 @@ def es_admin(user_id):
 
 def en_mantenimiento():
     return bool(_stats.get("mantenimiento"))
+
+
+async def registrar_usuario(user_id, nombre, username):
+    """Registra al usuario sin sumar historial."""
+    async with _stats_lock:
+        key = str(user_id)
+        u = _stats["users"].get(key)
+        if u is None:
+            _stats["users"][key] = {
+                "name": nombre or "", "username": username or "",
+                "total_original": 0, "total_comprimido": 0, "count": 0,
+                "first_seen": time.time(), "last_seen": time.time(),
+            }
+        else:
+            if nombre:
+                u["name"] = nombre
+            if username:
+                u["username"] = username
+            u["last_seen"] = time.time()
+        save_stats()
 
 
 async def registrar_uso(user_id, nombre, username, size_in, size_out, calidad,
@@ -217,8 +239,11 @@ def card(title: str, lines) -> str:
 #  HELPERS
 # ═══════════════════════════════════════════════════════════════
 def fmt_size(n):
-    if not n:
+    if n is None:
         return "?"
+    if n == 0:
+        return "0 B"
+    n = float(n)
     for u in ["B", "KB", "MB", "GB"]:
         if n < 1024:
             return f"{n:.1f} {u}"
@@ -446,7 +471,7 @@ class ColaGlobal:
         inicio = time.time()
         try:
             while (chat_id, msg_id) in self.observers:
-                await asyncio.sleep(4)
+                await asyncio.sleep(3)
                 if time.time() - inicio > 1800:
                     break
                 ev = self.observers.get((chat_id, msg_id))
@@ -501,6 +526,8 @@ class ColaGlobal:
                     "",
                     f"📍 Estás en la posición #{pos} de {total}",
                     "",
+                    "🎛 Se actualiza en tiempo real.",
+                    "",
                     CREATOR_TAG,
                 ]),
                 buttons=[[Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"cancel:queue")]],
@@ -524,7 +551,7 @@ class ColaGlobal:
         if not items_snap and not proc:
             return card("⏳ ᴄᴏʟᴀ", [
                 "No hay operaciones en curso.",
-                "🔄 Se actualiza sola cada 4s.",
+                "🔄 Se actualiza sola cada 3s.",
                 "",
                 CREATOR_TAG,
             ])
@@ -574,30 +601,33 @@ class Job:
 current_job: Job = None
 
 
+def _botones_progreso(paused: bool):
+    if paused:
+        return [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"),
+                 Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+    return [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
+             Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+
+
 async def _render_progress(job: Job):
     if job.stage == "descargando":
         s = job.stats
         title = "⏸ ᴘᴀᴜꜱᴀᴅᴏ" if job.paused else "📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ"
         lineas = [
             f"📁 {{mono:{job.name}}}",
+            f"🎯 Calidad final: {job.calidad}ᴘ",
             "",
             f"{{mono:{barra(s.get('pct', 0))}}}  {s.get('pct', 0):.1f}%",
             "",
-            f"📊 {fmt_size(s.get('done', 0))}/{fmt_size(s.get('total', 0))}",
+            f"📦 {fmt_size(s.get('done', 0))} / {fmt_size(s.get('total', 0))}",
             f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
         ]
         if job.paused:
             lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ ᴘᴏʀ ᴇʟ ᴜꜱᴜᴀʀɪᴏ")
         lineas += ["", CREATOR_TAG]
-        buttons = (
-            [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"),
-              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
-            if job.paused else
-            [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
-              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
-        )
         try:
-            await job.msg.edit(card(title, lineas), parse_mode="html", buttons=buttons)
+            await job.msg.edit(card(title, lineas), parse_mode="html",
+                               buttons=_botones_progreso(job.paused))
         except Exception:
             pass
 
@@ -609,21 +639,15 @@ async def _render_progress(job: Job):
             f"🎚 Bitrate: {s.get('br', 0)}kbps",
             f"{{mono:{barra(s.get('pct', 0))}}}  {s.get('pct', 0):.1f}%",
             "",
-            f"📦 {fmt_size(s.get('done_bytes', 0))}/{fmt_size(job.size)}",
+            f"📦 {fmt_size(s.get('done_bytes', 0))} / {fmt_size(job.size)}",
             f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
         ]
         if job.paused:
             lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ ᴘᴏʀ ᴇʟ ᴜꜱᴜᴀʀɪᴏ")
         lineas += ["", CREATOR_TAG]
-        buttons = (
-            [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"),
-              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
-            if job.paused else
-            [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
-              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
-        )
         try:
-            await job.msg.edit(card(title, lineas), parse_mode="html", buttons=buttons)
+            await job.msg.edit(card(title, lineas), parse_mode="html",
+                               buttons=_botones_progreso(job.paused))
         except Exception:
             pass
 
@@ -655,6 +679,13 @@ async def descargar_con_pausa(job: Job, message, path):
                              "speed": speed, "eta": eta}
                 if not job.paused:
                     await _render_progress(job)
+
+    # Forzar render final al 100% ANTES de pasar a compresión
+    if total > 0 and not job.cancelled:
+        elapsed = max(0.001, time.time() - inicio)
+        job.stats = {"pct": 100, "done": total, "total": total,
+                     "speed": total / elapsed / 1024 / 1024, "eta": 0}
+        await _render_progress(job)
 
 
 async def comprimir(job: Job, entrada, salida, calidad, dims):
@@ -739,7 +770,7 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         size_out = os.path.getsize(salida)
         if size_out == 0:
             if i == len(intentos) - 1:
-                raise RuntimeError("Archivo de salida vacío")
+                raise RuntimeError("Video de salida vacío")
             continue
 
         if size_out < size_in * 0.85 or i == len(intentos) - 1:
@@ -760,21 +791,26 @@ async def ejecutar_item(job: Job):
     user_id = job.user_id
     chat_id = job.chat_id
 
-    job.msg = await bot.send_message(
-        chat_id,
-        card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
-            f"📁 {{mono:{nombre}}}",
-            f"📦 {fmt_size(size)}",
-            f"{{mono:{barra(0)}}}  0%",
-            "",
-            "🎛 Pausa o cancela con los botones.",
-            "",
-            CREATOR_TAG,
-        ]),
-        parse_mode="html",
-        buttons=[[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
-                  Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]],
-    )
+    # Reutilizamos el mensaje de la cola para evitar duplicados.
+    initial_text = card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
+        f"📁 {{mono:{nombre}}}",
+        f"🎯 Calidad final: {calidad}ᴘ",
+        f"📦 {fmt_size(size)}",
+        f"{{mono:{barra(0)}}}  0%",
+        "",
+        "🎛 Pausa o cancela con los botones.",
+        "",
+        CREATOR_TAG,
+    ])
+    try:
+        await item["event"].edit(initial_text, parse_mode="html",
+                                 buttons=_botones_progreso(False))
+        job.msg = item["event"]
+    except Exception:
+        job.msg = await bot.send_message(
+            chat_id, initial_text, parse_mode="html",
+            buttons=_botones_progreso(False),
+        )
 
     carpeta = os.path.abspath(f"descargas_{user_id}_{int(time.time())}")
     os.makedirs(carpeta, exist_ok=True)
@@ -783,6 +819,7 @@ async def ejecutar_item(job: Job):
     dato["carpeta"] = carpeta
     dato["entrada"] = entrada
 
+    # ── Descarga ─────────────────────────────────────────────
     try:
         await descargar_con_pausa(job, item["msg"], entrada)
     except asyncio.CancelledError:
@@ -806,8 +843,13 @@ async def ejecutar_item(job: Job):
         shutil.rmtree(carpeta, ignore_errors=True)
         return
 
+    # ── Transición INSTANTÁNEA a compresión ──────────────────
     job.stage = "comprimiendo"
-    job.stats = {"pct": 0, "done_bytes": 0, "br": 0, "speed": 0, "eta": 0}
+    intentos = INTENTOS.get(calidad, INTENTOS[480])
+    job.stats = {"pct": 0, "done_bytes": 0, "br": intentos[0][0],
+                 "speed": 0, "eta": 0}
+    await _render_progress(job)
+
     if not dato.get("dims"):
         dato["dims"] = await asyncio.to_thread(obtener_dimensiones, entrada)
 
@@ -932,17 +974,21 @@ async def broadcast_all(texto, botones=None):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  TECLADO FIJO (usa Button.text → sin TypeError)
+#  TECLADO FIJO (small-caps)
 # ═══════════════════════════════════════════════════════════════
-KB_TEXTS = {"📊 Top", "📜 Historial", "⏳ Cola", "📤 Enviar video"}
+BTN_TOP = sc("📊 Top")
+BTN_HIST = sc("📜 Historial")
+BTN_COLA = sc("⏳ Cola")
+BTN_ENVIAR = sc("📤 Enviar video")
+KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR}
 
 
 def main_kb():
     return [
-        [Button.text("📊 Top", resize=True, persistent=True),
-         Button.text("📜 Historial")],
-        [Button.text("⏳ Cola"),
-         Button.text("📤 Enviar video")],
+        [Button.text(BTN_TOP, resize=True, persistent=True),
+         Button.text(BTN_HIST)],
+        [Button.text(BTN_COLA),
+         Button.text(BTN_ENVIAR)],
     ]
 
 
@@ -951,9 +997,25 @@ def main_kb():
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True, pattern=r"^/start"))
 async def cmd_start(event):
-    if en_mantenimiento() and not es_admin(event.sender_id):
+    sender = await event.get_sender()
+    nombre = (getattr(sender, "first_name", None) or "").strip()
+    apellido = (getattr(sender, "last_name", None) or "").strip()
+    display = (nombre + " " + apellido).strip() or "Usuario"
+    username = getattr(sender, "username", None) or ""
+    uid = event.sender_id
+
+    # Registrar en stats aunque no comprima aún
+    try:
+        await registrar_usuario(uid, display, username)
+    except Exception:
+        pass
+
+    if en_mantenimiento() and not es_admin(uid):
         await event.respond(
             card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
+                f"👤 {display}",
+                f"🆔 {uid}",
+                "",
                 "El bot está en mantenimiento.",
                 "Por ahora vuelve más tarde.",
                 "",
@@ -964,7 +1026,15 @@ async def cmd_start(event):
             parse_mode="html",
         )
         return
-    texto = card("🎬 ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀᴇꜱꜱᴏʀ", [
+
+    lineas = [
+        f"👤 {display}",
+    ]
+    if username:
+        lineas.append(f"🔗 @{username}")
+    lineas.append(f"🆔 {uid}")
+    lineas += [
+        "",
         "👋 ¡Hola! Envíame un video y",
         "te lo exprimo al máximo. 🔥",
         "",
@@ -972,15 +1042,16 @@ async def cmd_start(event):
         "🎛 Usa los botones de abajo.",
         "",
         CREATOR_TAG,
-    ])
-    await event.respond(texto, parse_mode="html", buttons=main_kb())
+    ]
+    await event.respond(card("🎬 ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀᴇꜱꜱᴏʀ", lineas),
+                        parse_mode="html", buttons=main_kb())
 
 
 # ═══════════════════════════════════════════════════════════════
 #  BOTONES DEL TECLADO
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.is_private and e.raw_text == "📤 Enviar video"))
+    func=lambda e: e.is_private and e.raw_text == BTN_ENVIAR))
 async def kb_enviar(event):
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.respond(
@@ -997,7 +1068,7 @@ async def kb_enviar(event):
         return
     await event.respond(
         card("📹 ᴇɴᴠɪᴀ ᴜɴ ᴠɪᴅᴇᴏ", [
-            "Envíame un video (como archivo o video).",
+            "Envíame un video para empezar.",
             "",
             CREATOR_TAG,
         ]),
@@ -1007,12 +1078,16 @@ async def kb_enviar(event):
 
 
 @bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.is_private and e.raw_text == "📊 Top"))
+    func=lambda e: e.is_private and e.raw_text == BTN_TOP))
 async def kb_top(event):
-    users = list(_stats["users"].values())
+    users = [u for u in _stats["users"].values() if u.get("count", 0) > 0]
     if not users:
         texto = card("📊 ᴛᴏᴘ ᴜꜱᴏ", [
-            "Aún no hay datos.", "", "Envía un video para empezar.", "", CREATOR_TAG,
+            "Aún no hay datos.",
+            "",
+            "Envía un video para empezar.",
+            "",
+            CREATOR_TAG,
         ])
     else:
         users.sort(key=lambda u: u.get("total_original", 0), reverse=True)
@@ -1028,7 +1103,7 @@ async def kb_top(event):
 
 
 @bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.is_private and e.raw_text == "📜 Historial"))
+    func=lambda e: e.is_private and e.raw_text == BTN_HIST))
 async def kb_hist(event):
     uid = event.sender_id
     if es_admin(uid):
@@ -1064,7 +1139,7 @@ async def kb_hist(event):
 
 
 @bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.is_private and e.raw_text == "⏳ Cola"))
+    func=lambda e: e.is_private and e.raw_text == BTN_COLA))
 async def kb_cola(event):
     items_snap, proc = await cola.snapshot()
     msg = await event.respond(
@@ -1154,7 +1229,11 @@ async def cb_cancel_queue(event):
     try:
         await event.edit(
             card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ", [
-                "Saliste de la cola.", "", "Envía otro video cuando quieras.", "", CREATOR_TAG,
+                "Saliste de la cola.",
+                "",
+                "Envía otro video cuando quieras.",
+                "",
+                CREATOR_TAG,
             ]),
             parse_mode="html",
         )
@@ -1195,19 +1274,21 @@ async def recibir(event):
         )
         return
 
-    archivo = event.message.file
-    mime = archivo.mime_type or ""
-    nombre = archivo.name or "video.mp4"
+    f = event.message.file
+    mime = f.mime_type or ""
+    nombre = f.name or "video.mp4"
     lname = nombre.lower()
     if not mime.startswith("video/") and not lname.endswith(EXT):
-        await event.respond("🚫 Ese archivo no parece ser un video.")
+        await event.respond("🚫 Eso no parece ser un video.")
         return
 
     if await cola.esta_procesando(event.sender_id):
         await event.respond(
             card("⏳ ᴇꜱᴘᴇʀᴀ", [
                 "Tu video anterior se está procesando.",
-                "Espera a que termine y envía el nuevo.", "", CREATOR_TAG,
+                "Espera a que termine y envía el nuevo.",
+                "",
+                CREATOR_TAG,
             ]),
             parse_mode="html",
         )
@@ -1220,10 +1301,10 @@ async def recibir(event):
     if old and old.get("carpeta"):
         shutil.rmtree(old["carpeta"], ignore_errors=True)
 
-    size = archivo.size or 0
-    w = getattr(archivo, "width", None)
-    h = getattr(archivo, "height", None)
-    dur = getattr(archivo, "duration", None) or 0
+    size = f.size or 0
+    w = getattr(f, "width", None)
+    h = getattr(f, "height", None)
+    dur = getattr(f, "duration", None) or 0
     dims = (w, h) if (w and h) else None
 
     disponibles = available_qualities(size, dur, dims)
@@ -1232,8 +1313,11 @@ async def recibir(event):
             card("⚠️ ᴠɪᴅᴇᴏ ʏᴀ ᴄᴏᴍᴘʀɪᴍɪᴅᴏ", [
                 "Este video ya está muy comprimido",
                 "o su resolución es muy baja.",
-                "", "No se puede reducir más sin perder",
-                "calidad real. Envía otro video.", "", CREATOR_TAG,
+                "",
+                "No se puede reducir más sin perder",
+                "calidad real. Envía otro video.",
+                "",
+                CREATOR_TAG,
             ]),
             parse_mode="html", buttons=main_kb(),
         )
@@ -1309,7 +1393,9 @@ async def elegir(event):
             f"📦 Original: {fmt_size(size)}",
             f"🎯 Calidad: {calidad}ᴘ",
             f"📉 Estimado: ~{fmt_size(est)}",
-            "", aviso, "",
+            "",
+            aviso,
+            "",
             f"✅ ¿Aceptar la compresión a {calidad}ᴘ?",
             CREATOR_TAG,
         ]),
@@ -1474,7 +1560,8 @@ async def cb_adm_add(event):
             "Puedes obtenerlo con @userinfobot.",
             "",
             "Envía /cancelar para abortar.",
-            "", CREATOR_TAG,
+            "",
+            CREATOR_TAG,
         ]),
         parse_mode="html",
     )
@@ -1490,7 +1577,10 @@ async def cb_adm_del(event):
     await event.edit(
         card("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", [
             "Envíame el ID del admin a quitar.",
-            "", "Envía /cancelar para abortar.", "", CREATOR_TAG,
+            "",
+            "Envía /cancelar para abortar.",
+            "",
+            CREATOR_TAG,
         ]),
         parse_mode="html",
     )
@@ -1552,7 +1642,8 @@ async def cb_adm_broadcast(event):
             "",
             "Puedes usar HTML básico (<b>, <i>, <code>).",
             "Envía /cancelar para abortar.",
-            "", CREATOR_TAG,
+            "",
+            CREATOR_TAG,
         ]),
         parse_mode="html",
     )
@@ -1614,7 +1705,8 @@ async def admin_state_input(event):
                 card("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ ᴛᴇʀᴍɪɴᴀᴅᴏ", [
                     f"✅ Enviados: {env}",
                     f"❌ Fallidos: {fall}",
-                    "", CREATOR_TAG,
+                    "",
+                    CREATOR_TAG,
                 ]),
                 parse_mode="html",
             )
@@ -1647,9 +1739,10 @@ async def texto(event):
         return
     await event.respond(
         card("📹 ᴇɴᴠɪᴀ ᴜɴ ᴠɪᴅᴇᴏ", [
-            "Envíame un video (como archivo o video).",
+            "Envíame un video para empezar.",
             "O usa los botones de abajo.",
-            "", CREATOR_TAG,
+            "",
+            CREATOR_TAG,
         ]),
         parse_mode="html", buttons=main_kb(),
     )
