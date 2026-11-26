@@ -1,11 +1,10 @@
 =============================================================================
-   VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT (CORREGIDO)
-   - Botonera fija en small-caps (ᴛᴏᴘ · ʜɪꜱᴛᴏʀɪᴀʟ · ᴄᴏʟᴀ · ᴇɴᴠɪᴀʀ · ꜱᴏᴘᴏʀᴛᴇ)
-   - Bienvenida con nombre e ID del usuario
-   - Pausar/Reanudar (pierde su lugar en la cola si pausa)
-   - Historial 100% PERSONAL (reenvío del video al tocar)
-   - /admin: admins, broadcast, stats, registros, MANTENIMIENTO
-   - Fix: Timeouts anti-frizado, soporte y lógica de cola fluida
+   VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT (VERSIÓN ESTABLE)
+   - Soporte integrado (mensajes directos a admins)
+   - Historial 100% Personal
+   - Cola con auto-refresh y sistema de pausa/reanudar (pierde turno al pausar)
+   - /admin con reporte de registros y stats
+   - Anti-frizado (Timeouts en red y FFmpeg)
    - Creador: NIURCA
 =============================================================================
 """
@@ -44,7 +43,6 @@ INTENTOS = {
 CREATOR_TAG = "🚀 ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
 
 class JobSkipped(Exception):
-    """Excepción para pausar sin borrar los archivos"""
     pass
 
 # ═══════════════════════════════════════════════════════════════
@@ -411,7 +409,7 @@ class ColaGlobal:
     def __init__(self):
         self.lock = asyncio.Lock()
         self.items = []
-        self.paused_items = {}  # user_id -> item
+        self.paused_items = {}
         self.procesando = None
         self.observers = {}
         self._refresh_tasks = {}
@@ -853,7 +851,6 @@ async def ejecutar_item(job: Job):
     dato["carpeta"] = carpeta
     dato["entrada"] = entrada
 
-    # ── Descarga ─────────────────────────────────────────────
     try:
         if os.path.exists(entrada) and os.path.getsize(entrada) == size:
             job.stats = {"pct": 100, "done": size, "total": size,
@@ -884,7 +881,6 @@ async def ejecutar_item(job: Job):
         shutil.rmtree(carpeta, ignore_errors=True)
         return
 
-    # ── Transición INSTANTÁNEA a compresión ──────────────────
     job.stage = "comprimiendo"
     intentos = INTENTOS.get(calidad, INTENTOS[480])
     job.stats = {"pct": 0, "done_bytes": 0, "br": intentos[0][0],
@@ -982,7 +978,7 @@ async def worker_cola():
             try:
                 await ejecutar_item(current_job)
             except JobSkipped:
-                pass # El video está pausado, sigue con el siguiente en la cola
+                pass
             except asyncio.CancelledError:
                 pass
             except Exception as e:
@@ -1039,7 +1035,6 @@ def main_kb():
     ]
 
 
-# Estados para el soporte de usuarios
 user_states = {}
 
 # ═══════════════════════════════════════════════════════════════
@@ -1129,9 +1124,6 @@ async def kb_enviar(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_SOPORTE))
 async def kb_soporte(event):
-    if en_mantenimiento() and not es_admin(event.sender_id):
-        # Aun en mantenimiento, permitimos enviar soporte
-        pass
     user_states[event.sender_id] = {"action": "support"}
     await event.respond(
         card("📩 ꜱᴏᴘᴏʀᴛᴇ", [
@@ -1934,12 +1926,21 @@ async def texto(event):
 async def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("Falta ffmpeg/ffprobe. Instálalos con: sudo apt install ffmpeg")
-    await bot.start(bot_token=BOT_TOKEN)
-    yo = await bot.get_me()
-    log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
-    if not ADMIN_ID:
-        log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
+    
+    log.info("Iniciando conexión con Telegram...")
+    try:
+        await bot.start(bot_token=BOT_TOKEN)
+        yo = await bot.get_me()
+        log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
+        if not ADMIN_ID:
+            log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
+    except Exception as e:
+        log.error(f"❌ Error crítico al conectar: {e}")
+        return
+
     asyncio.create_task(worker_cola())
+    log.info("✅ Worker de la cola iniciado.")
+    log.info("Esperando mensajes...")
     await bot.run_until_disconnected()
 
 
