@@ -1,13 +1,13 @@
-"""
 =============================================================================
-   VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT
+   VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT (CORREGIDO)
    - Botonera fija en small-caps (ᴛᴏᴘ · ʜɪꜱᴛᴏʀɪᴀʟ · ᴄᴏʟᴀ · ᴇɴᴠɪᴀʀ)
    - Bienvenida con nombre e ID del usuario
    - Pausar/Reanudar/Cancelar en descarga y compresión
    - Transición instantánea 100% descarga → 0% compresión
-   - Historial con reenvío del video al tocar
+   - Historial 100% PERSONAL (reenvío del video al tocar)
    - /admin: admins, broadcast, stats, MANTENIMIENTO
    - Cola con auto-refresh (real, sin botón)
+   - Fix: Timeouts anti-frizado en descarga y FFmpeg
    - Creador: NIURCA
 =============================================================================
 """
@@ -90,7 +90,6 @@ def en_mantenimiento():
 
 
 async def registrar_usuario(user_id, nombre, username):
-    """Registra al usuario sin sumar historial."""
     async with _stats_lock:
         key = str(user_id)
         u = _stats["users"].get(key)
@@ -388,7 +387,7 @@ async def remux_seguro(entrada, salida):
             "-max_muxing_queue_size", "4096", tmp,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
-        await proc.wait()
+        await asyncio.wait_for(proc.wait(), timeout=300)
         if proc.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
             os.replace(tmp, salida)
             return True
@@ -496,7 +495,7 @@ class ColaGlobal:
         except asyncio.CancelledError:
             pass
         finally:
-            self._refresh_tasks.pop((chat_id, msg_id), None)
+            self.remove_observer(chat_id, msg_id)
 
     async def snapshot(self):
         async with self.lock:
@@ -660,11 +659,24 @@ async def descargar_con_pausa(job: Job, message, path):
     done = 0
     inicio = time.time()
     ultimo = [0.0]
+    
+    # Anti-frizado: limitador de tiempo por si la red cae
+    iterator = bot.iter_download(message.media)
+    
     with open(path, "wb") as f:
-        async for chunk in bot.iter_download(message.media):
+        while True:
             await job.pause_evt.wait()
             if job.cancelled:
                 raise asyncio.CancelledError()
+                
+            try:
+                # Timeout de 120s por trozo para evitar congelamiento
+                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=120)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                raise RuntimeError("Descarga colgada (timeout de red)")
+
             f.write(chunk)
             done += len(chunk)
             now = time.time()
@@ -725,30 +737,46 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         ultimo = [0.0]
 
         async def lector():
-            async for linea in proc.stderr:
-                t = linea.decode(errors="ignore").strip()
-                if not t.startswith("out_time_ms="):
-                    continue
+            while True:
                 try:
-                    ms = int(t.split("=", 1)[1])
-                except ValueError:
-                    continue
-                now = time.time()
-                if dur_total > 0 and now - ultimo[0] >= 1.0:
-                    ultimo[0] = now
-                    pct = min(100.0, (ms / 1_000_000) / dur_total * 100)
-                    elapsed = max(0.001, now - inicio)
-                    bytes_proc = size_in * (pct / 100)
-                    speed = bytes_proc / 1024 / 1024 / elapsed
-                    restante = size_in - bytes_proc
-                    eta = int(restante / (bytes_proc / elapsed)) if bytes_proc > 0 else 0
-                    job.stats = {"pct": pct, "done_bytes": bytes_proc, "br": br,
-                                 "speed": speed, "eta": eta}
-                    if not job.paused:
-                        await _render_progress(job)
+                    linea = await proc.stderr.readline()
+                    if not linea:
+                        break
+                    t = linea.decode(errors="ignore").strip()
+                    if not t.startswith("out_time_ms="):
+                        continue
+                    try:
+                        ms = int(t.split("=", 1)[1])
+                    except ValueError:
+                        continue
+                    now = time.time()
+                    if dur_total > 0 and now - ultimo[0] >= 1.0:
+                        ultimo[0] = now
+                        pct = min(100.0, (ms / 1_000_000) / dur_total * 100)
+                        elapsed = max(0.001, now - inicio)
+                        bytes_proc = size_in * (pct / 100)
+                        speed = bytes_proc / 1024 / 1024 / elapsed
+                        restante = size_in - bytes_proc
+                        eta = int(restante / (bytes_proc / elapsed)) if bytes_proc > 0 else 0
+                        job.stats = {"pct": pct, "done_bytes": bytes_proc, "br": br,
+                                     "speed": speed, "eta": eta}
+                        if not job.paused:
+                            await _render_progress(job)
+                except Exception:
+                    break
 
         reader = asyncio.create_task(lector())
-        await proc.wait()
+        
+        try:
+            # Anti-frizado: límite de 2 horas máximo por intento de compresión
+            await asyncio.wait_for(proc.wait(), timeout=7200)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise RuntimeError("FFmpeg colgado (tardó demasiado tiempo)")
+        except asyncio.CancelledError:
+            proc.kill()
+            raise
+            
         await reader
         job.ffmpeg_proc = None
 
@@ -791,7 +819,6 @@ async def ejecutar_item(job: Job):
     user_id = job.user_id
     chat_id = job.chat_id
 
-    # Reutilizamos el mensaje de la cola para evitar duplicados.
     initial_text = card("📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ", [
         f"📁 {{mono:{nombre}}}",
         f"🎯 Calidad final: {calidad}ᴘ",
@@ -802,6 +829,8 @@ async def ejecutar_item(job: Job):
         "",
         CREATOR_TAG,
     ])
+    
+    # Previene error si el mensaje original de la cola expiró
     try:
         await item["event"].edit(initial_text, parse_mode="html",
                                  buttons=_botones_progreso(False))
@@ -1004,7 +1033,6 @@ async def cmd_start(event):
     username = getattr(sender, "username", None) or ""
     uid = event.sender_id
 
-    # Registrar en stats aunque no comprima aún
     try:
         await registrar_usuario(uid, display, username)
     except Exception:
@@ -1102,18 +1130,16 @@ async def kb_top(event):
     await event.respond(texto, parse_mode="html", buttons=main_kb())
 
 
+# ═══════════════════════════════════════════════════════════════
+#  HISTORIAL (AHORA ES 100% PERSONAL Y COHERENTE)
+# ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_HIST))
 async def kb_hist(event):
     uid = event.sender_id
-    if es_admin(uid):
-        items = _stats["historial"][:12]
-        titulo = "📜 ʜɪꜱᴛᴏʀɪᴀʟ ɢʟᴏʙᴀʟ"
-        ver_todos = True
-    else:
-        items = [h for h in _stats["historial"] if h.get("user_id") == uid][:12]
-        titulo = "📜 ᴛᴜ ʜɪꜱᴛᴏʀɪᴀʟ"
-        ver_todos = False
+    # Filtro estricto para que SOLO vea su propio historial
+    items = [h for h in _stats["historial"] if h.get("user_id") == uid][:15]
+    titulo = "📜 ᴛᴜ ʜɪꜱᴛᴏʀɪᴀʟ"
 
     if not items:
         await event.respond(
@@ -1127,10 +1153,8 @@ async def kb_hist(event):
     for h in items:
         fecha = time.strftime("%d/%m %H:%M", time.localtime(h["ts"]))
         nm = (h.get("filename") or "video")[:28]
-        label = f"🎬 {nm} · {fmt_size(h['comprimido'])} · {h['calidad']}ᴘ · {fecha}"
-        if ver_todos:
-            who = h.get("name") or h.get("username") or str(h.get("user_id"))
-            label = f"👤{who[:12]} · {nm}"
+        label = f"🎬 {nm} · {fmt_size(h['comprimido'])} · {h['calidad']}ᴘ"
+        
         if h.get("msg_id"):
             botones.append([Button.inline(label, f"hist_item:{h['msg_id']}:{h.get('chat_id', 0)}".encode())])
     botones.append([Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")])
