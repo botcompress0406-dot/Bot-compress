@@ -1,13 +1,11 @@
 =============================================================================
    VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT (CORREGIDO)
-   - Botonera fija en small-caps (ᴛᴏᴘ · ʜɪꜱᴛᴏʀɪᴀʟ · ᴄᴏʟᴀ · ᴇɴᴠɪᴀʀ)
+   - Botonera fija en small-caps (ᴛᴏᴘ · ʜɪꜱᴛᴏʀɪᴀʟ · ᴄᴏʟᴀ · ᴇɴᴠɪᴀʀ · ꜱᴏᴘᴏʀᴛᴇ)
    - Bienvenida con nombre e ID del usuario
-   - Pausar/Reanudar/Cancelar en descarga y compresión
-   - Transición instantánea 100% descarga → 0% compresión
+   - Pausar/Reanudar (pierde su lugar en la cola si pausa)
    - Historial 100% PERSONAL (reenvío del video al tocar)
-   - /admin: admins, broadcast, stats, MANTENIMIENTO
-   - Cola con auto-refresh (real, sin botón)
-   - Fix: Timeouts anti-frizado en descarga y FFmpeg
+   - /admin: admins, broadcast, stats, registros, MANTENIMIENTO
+   - Fix: Timeouts anti-frizado, soporte y lógica de cola fluida
    - Creador: NIURCA
 =============================================================================
 """
@@ -44,6 +42,10 @@ INTENTOS = {
     1080: [(3000, "ultrafast", 128, False),(2000, "superfast", 96, False),(1500, "superfast", 96, False)],
 }
 CREATOR_TAG = "🚀 ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
+
+class JobSkipped(Exception):
+    """Excepción para pausar sin borrar los archivos"""
+    pass
 
 # ═══════════════════════════════════════════════════════════════
 #  ESTADÍSTICAS + ADMINS + MANTENIMIENTO
@@ -403,12 +405,13 @@ async def remux_seguro(entrada, salida):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  COLA GLOBAL CON AUTO-REFRESH
+#  COLA GLOBAL
 # ═══════════════════════════════════════════════════════════════
 class ColaGlobal:
     def __init__(self):
         self.lock = asyncio.Lock()
         self.items = []
+        self.paused_items = {}  # user_id -> item
         self.procesando = None
         self.observers = {}
         self._refresh_tasks = {}
@@ -587,6 +590,7 @@ class Job:
         self.size = item["size"]
         self.calidad = item["calidad"]
         self.paused = False
+        self.skipped = False
         self.cancelled = False
         self.pause_evt = asyncio.Event()
         self.pause_evt.set()
@@ -602,9 +606,9 @@ current_job: Job = None
 
 def _botones_progreso(paused: bool):
     if paused:
-        return [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"),
+        return [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ (ɪʀ ᴀʟ ᴠᴀʟʟᴀ)", b"job_resume"),
                  Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
-    return [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
+    return [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ (ᴘɪᴇʀᴅᴇ ᴘᴜᴇꜱᴛᴏ)", b"job_pause"),
              Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
 
 
@@ -622,7 +626,7 @@ async def _render_progress(job: Job):
             f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
         ]
         if job.paused:
-            lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ ᴘᴏʀ ᴇʟ ᴜꜱᴜᴀʀɪᴏ")
+            lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ. Has perdido tu turno.")
         lineas += ["", CREATOR_TAG]
         try:
             await job.msg.edit(card(title, lineas), parse_mode="html",
@@ -642,7 +646,7 @@ async def _render_progress(job: Job):
             f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
         ]
         if job.paused:
-            lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ ᴘᴏʀ ᴇʟ ᴜꜱᴜᴀʀɪᴏ")
+            lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ. Has perdido tu turno.")
         lineas += ["", CREATOR_TAG]
         try:
             await job.msg.edit(card(title, lineas), parse_mode="html",
@@ -652,7 +656,7 @@ async def _render_progress(job: Job):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  DESCARGA / COMPRESIÓN CON PAUSA
+#  DESCARGA / COMPRESIÓN
 # ═══════════════════════════════════════════════════════════════
 async def descargar_con_pausa(job: Job, message, path):
     total = message.file.size or 0
@@ -660,17 +664,17 @@ async def descargar_con_pausa(job: Job, message, path):
     inicio = time.time()
     ultimo = [0.0]
     
-    # Anti-frizado: limitador de tiempo por si la red cae
     iterator = bot.iter_download(message.media)
     
     with open(path, "wb") as f:
         while True:
+            if job.skipped:
+                raise JobSkipped()
             await job.pause_evt.wait()
             if job.cancelled:
                 raise asyncio.CancelledError()
                 
             try:
-                # Timeout de 120s por trozo para evitar congelamiento
                 chunk = await asyncio.wait_for(iterator.__anext__(), timeout=120)
             except StopAsyncIteration:
                 break
@@ -692,8 +696,7 @@ async def descargar_con_pausa(job: Job, message, path):
                 if not job.paused:
                     await _render_progress(job)
 
-    # Forzar render final al 100% ANTES de pasar a compresión
-    if total > 0 and not job.cancelled:
+    if total > 0 and not job.cancelled and not job.skipped:
         elapsed = max(0.001, time.time() - inicio)
         job.stats = {"pct": 100, "done": total, "total": total,
                      "speed": total / elapsed / 1024 / 1024, "eta": 0}
@@ -709,6 +712,8 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
     for i, (br, preset, br_a, mono) in enumerate(intentos):
         if job.cancelled:
             raise asyncio.CancelledError()
+        if job.skipped:
+            raise JobSkipped()
 
         cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-i", entrada]
         if dims_out:
@@ -768,7 +773,6 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         reader = asyncio.create_task(lector())
         
         try:
-            # Anti-frizado: límite de 2 horas máximo por intento de compresión
             await asyncio.wait_for(proc.wait(), timeout=7200)
         except asyncio.TimeoutError:
             proc.kill()
@@ -782,6 +786,8 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
 
         if job.cancelled:
             raise asyncio.CancelledError()
+        if job.skipped:
+            raise JobSkipped()
 
         if proc.returncode != 0:
             if i == len(intentos) - 1:
@@ -830,7 +836,6 @@ async def ejecutar_item(job: Job):
         CREATOR_TAG,
     ])
     
-    # Previene error si el mensaje original de la cola expiró
     try:
         await item["event"].edit(initial_text, parse_mode="html",
                                  buttons=_botones_progreso(False))
@@ -850,7 +855,14 @@ async def ejecutar_item(job: Job):
 
     # ── Descarga ─────────────────────────────────────────────
     try:
-        await descargar_con_pausa(job, item["msg"], entrada)
+        if os.path.exists(entrada) and os.path.getsize(entrada) == size:
+            job.stats = {"pct": 100, "done": size, "total": size,
+                         "speed": 0, "eta": 0}
+            await _render_progress(job)
+        else:
+            await descargar_con_pausa(job, item["msg"], entrada)
+    except JobSkipped:
+        raise
     except asyncio.CancelledError:
         shutil.rmtree(carpeta, ignore_errors=True)
         try:
@@ -885,6 +897,8 @@ async def ejecutar_item(job: Job):
     salida = os.path.join(carpeta, f"video_{calidad}p.mp4")
     try:
         size_out, br_final = await comprimir(job, entrada, salida, calidad, dato["dims"])
+    except JobSkipped:
+        raise
     except asyncio.CancelledError:
         shutil.rmtree(carpeta, ignore_errors=True)
         try:
@@ -967,6 +981,8 @@ async def worker_cola():
             current_job = Job(item)
             try:
                 await ejecutar_item(current_job)
+            except JobSkipped:
+                pass # El video está pausado, sigue con el siguiente en la cola
             except asyncio.CancelledError:
                 pass
             except Exception as e:
@@ -1009,7 +1025,8 @@ BTN_TOP = sc("📊 Top")
 BTN_HIST = sc("📜 Historial")
 BTN_COLA = sc("⏳ Cola")
 BTN_ENVIAR = sc("📤 Enviar video")
-KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR}
+BTN_SOPORTE = sc("📩 Soporte")
+KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR, BTN_SOPORTE}
 
 
 def main_kb():
@@ -1018,8 +1035,12 @@ def main_kb():
          Button.text(BTN_HIST)],
         [Button.text(BTN_COLA),
          Button.text(BTN_ENVIAR)],
+        [Button.text(BTN_SOPORTE)],
     ]
 
+
+# Estados para el soporte de usuarios
+user_states = {}
 
 # ═══════════════════════════════════════════════════════════════
 #  /start
@@ -1106,6 +1127,26 @@ async def kb_enviar(event):
 
 
 @bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.raw_text == BTN_SOPORTE))
+async def kb_soporte(event):
+    if en_mantenimiento() and not es_admin(event.sender_id):
+        # Aun en mantenimiento, permitimos enviar soporte
+        pass
+    user_states[event.sender_id] = {"action": "support"}
+    await event.respond(
+        card("📩 ꜱᴏᴘᴏʀᴛᴇ", [
+            "Escribe tu mensaje aquí y lo",
+            "enviaremos al administrador.",
+            "",
+            "Envía /cancelar para abortar.",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html", buttons=main_kb()
+    )
+
+
+@bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_TOP))
 async def kb_top(event):
     users = [u for u in _stats["users"].values() if u.get("count", 0) > 0]
@@ -1130,14 +1171,10 @@ async def kb_top(event):
     await event.respond(texto, parse_mode="html", buttons=main_kb())
 
 
-# ═══════════════════════════════════════════════════════════════
-#  HISTORIAL (AHORA ES 100% PERSONAL Y COHERENTE)
-# ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_HIST))
 async def kb_hist(event):
     uid = event.sender_id
-    # Filtro estricto para que SOLO vea su propio historial
     items = [h for h in _stats["historial"] if h.get("user_id") == uid][:15]
     titulo = "📜 ᴛᴜ ʜɪꜱᴛᴏʀɪᴀʟ"
 
@@ -1186,50 +1223,85 @@ async def cb_job_pause(event):
     if job.paused:
         await event.answer("Ya está pausado")
         return
+    
     job.paused = True
-    job.pause_evt.clear()
-    if job.stage == "comprimiendo" and job.ffmpeg_proc:
-        try:
-            job.ffmpeg_proc.send_signal(signal.SIGSTOP)
-        except Exception as e:
-            log.warning(f"SIGSTOP: {e}")
-    await event.answer("⏸ Pausado")
-    await _render_progress(job)
+    job.skipped = True
+    job.pause_evt.set()
+    
+    if job.ffmpeg_proc:
+        try: job.ffmpeg_proc.kill()
+        except Exception: pass
+        
+    cola.paused_items[event.sender_id] = job
+    
+    await event.answer("⏸ Pausado. Has perdido tu turno.")
+    try:
+        await event.edit(
+            card("⏸ ᴘᴀᴜꜱᴀᴅᴏ", [
+                "Has pausado tu trabajo.",
+                "Al reanudar, irás al final de la cola.",
+                "",
+                CREATOR_TAG
+            ]), 
+            buttons=[[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"), Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]], 
+            parse_mode="html"
+        )
+    except Exception: pass
 
 
 @bot.on(events.CallbackQuery(pattern=rb"^job_resume$"))
 async def cb_job_resume(event):
-    job = current_job
-    if not job or job.user_id != event.sender_id:
-        await event.answer()
+    uid = event.sender_id
+    job = cola.paused_items.pop(uid, None)
+    
+    if not job:
+        await event.answer("No tienes trabajos pausados.", alert=True)
         return
-    if not job.paused:
-        await event.answer("No está pausado")
-        return
+    
     job.paused = False
-    job.pause_evt.set()
-    if job.stage == "comprimiendo" and job.ffmpeg_proc:
-        try:
-            job.ffmpeg_proc.send_signal(signal.SIGCONT)
-        except Exception as e:
-            log.warning(f"SIGCONT: {e}")
-    await event.answer("▶️ Reanudado")
-    await _render_progress(job)
+    job.skipped = False
+    job.item["event"] = event
+    job.item["added_at"] = time.time()
+    await cola.agregar(job.item)
+    
+    await event.answer("▶️ Reanudado. Añadido al final de la cola.")
+    try:
+        await event.edit(
+            card("⏳ ᴇɴ ᴄᴏʟᴀ", [
+                "Tu trabajo ha sido reanudado.",
+                "Se ha movido al final de la cola.",
+                "",
+                CREATOR_TAG
+            ]), 
+            parse_mode="html"
+        )
+    except Exception: pass
 
 
 @bot.on(events.CallbackQuery(pattern=rb"^job_cancel$"))
 async def cb_job_cancel(event):
-    job = current_job
-    if not job or job.user_id != event.sender_id:
-        await event.answer()
+    uid = event.sender_id
+    
+    if uid in cola.paused_items:
+        p_job = cola.paused_items.pop(uid)
+        if p_job.item.get("dato") and p_job.item["dato"].get("carpeta"):
+            shutil.rmtree(p_job.item["dato"]["carpeta"], ignore_errors=True)
+        await event.answer("❌ Cancelado (desde pausa)")
+        try:
+            await event.edit(card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ", ["Trabajo eliminado.", "", CREATOR_TAG]), parse_mode="html")
+        except Exception: pass
         return
+
+    job = current_job
+    if not job or job.user_id != uid:
+        await event.answer("No es tu trabajo", alert=True)
+        return
+    
     job.cancelled = True
     job.pause_evt.set()
     if job.ffmpeg_proc:
-        try:
-            job.ffmpeg_proc.kill()
-        except Exception:
-            pass
+        try: job.ffmpeg_proc.kill()
+        except Exception: pass
     await event.answer("❌ Cancelado")
 
 
@@ -1505,7 +1577,8 @@ async def cmd_admin(event):
              Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
             [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
              Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
-            [Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
+            [Button.inline("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
+             Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
         ],
     )
 
@@ -1560,7 +1633,8 @@ async def cb_adm_mant(event):
              Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
             [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
              Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
-            [Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
+            [Button.inline("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
+             Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
         ],
     )
 
@@ -1652,6 +1726,40 @@ async def cb_adm_stats(event):
     )
 
 
+@bot.on(events.CallbackQuery(pattern=rb"^adm_registros$"))
+async def cb_adm_registros(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    
+    users = _stats.get("users", {})
+    admins = _stats.get("admins", [])
+    
+    lineas = [
+        f"👥 Usuarios totales: {len(users)}",
+        f"🛡 Admins extra: {len(admins)}",
+        ""
+    ]
+    
+    if admins:
+        lineas.append("🛡 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍɪɴꜱ:")
+        for a in admins:
+            lineas.append(f"• {a}")
+        lineas.append("")
+        
+    activos = sorted(users.items(), key=lambda x: x[1].get("count", 0), reverse=True)
+    if activos:
+        lineas.append("📊 ᴜꜱᴜᴀʀɪᴏꜱ ᴍÁꜱ ᴀᴄᴛɪᴠᴏꜱ:")
+        for uid, u in activos[:10]:
+            nm = u.get("name") or u.get("username") or "Anon"
+            lineas.append(f"• {nm} ({uid}) · {u.get('count', 0)}×")
+            
+    lineas += ["", CREATOR_TAG]
+    
+    await event.answer()
+    await event.edit(card("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", lineas), parse_mode="html")
+
+
 @bot.on(events.CallbackQuery(pattern=rb"^adm_broadcast$"))
 async def cb_adm_broadcast(event):
     if not es_admin(event.sender_id):
@@ -1739,6 +1847,53 @@ async def admin_state_input(event):
         return
 
 
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.sender_id in user_states))
+async def user_state_input(event):
+    uid = event.sender_id
+    state = user_states[uid]
+    action = state.get("action")
+    text = (event.raw_text or "").strip()
+
+    if text == "/cancelar":
+        del user_states[uid]
+        await event.respond("✅ Cancelado.", buttons=main_kb())
+        return
+
+    if action == "support":
+        del user_states[uid]
+        sender = await event.get_sender()
+        nombre = (getattr(sender, "first_name", None) or "").strip()
+        username = f"@{sender.username}" if getattr(sender, "username", None) else "Sin @"
+        
+        aviso_admin = card("📩 ᴍᴇɴꜱᴀᴊᴇ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
+            f"👤 De: {nombre}",
+            f"🔗 User: {username}",
+            f"🆔 ID: {uid}",
+            "",
+            "💬 Mensaje:",
+            f"{text}",
+            "",
+            CREATOR_TAG
+        ])
+        
+        admins_list = [ADMIN_ID] + _stats.get("admins", [])
+        enviado = False
+        for adm in admins_list:
+            if not adm: continue
+            try:
+                await bot.send_message(adm, aviso_admin, parse_mode="html")
+                enviado = True
+            except Exception:
+                pass
+        
+        if enviado:
+            await event.respond("✅ Tu mensaje ha sido enviado al soporte.", buttons=main_kb())
+        else:
+            await event.respond("❌ No se pudo enviar el mensaje (no hay admins disponibles).", buttons=main_kb())
+        return
+
+
 # ═══════════════════════════════════════════════════════════════
 #  TEXTO LIBRE
 # ═══════════════════════════════════════════════════════════════
@@ -1746,7 +1901,8 @@ async def admin_state_input(event):
     func=lambda e: e.is_private and e.message and e.message.file is None
     and e.raw_text and not e.raw_text.startswith("/")
     and e.raw_text not in KB_TEXTS
-    and e.sender_id not in admin_states))
+    and e.sender_id not in admin_states
+    and e.sender_id not in user_states))
 async def texto(event):
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.respond(
