@@ -29,6 +29,7 @@ API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
 BOT_TOKEN = "9226898275:AAG_BO4w8rO6mw16xKmYJn32tSmhuKdgS6w"
 
 ADMIN_ID = 8935843354  # ← dueño: Niurca
+EXTRA_ADMIN_IDS = (7935796405,)
 
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
 videos = {}
@@ -78,12 +79,21 @@ def save_stats():
         log.warning(f"save_stats: {e}")
 
 
+def admin_ids():
+    ids = {int(a) for a in EXTRA_ADMIN_IDS if a}
+    ids.update(int(a) for a in _stats.get("admins", []) if a)
+    if ADMIN_ID:
+        ids.add(int(ADMIN_ID))
+    return sorted(ids)
+
+
 def es_admin(user_id):
     if not user_id:
         return False
-    if ADMIN_ID and user_id == ADMIN_ID:
-        return True
-    return int(user_id) in [int(x) for x in _stats.get("admins", [])]
+    try:
+        return int(user_id) in admin_ids()
+    except (TypeError, ValueError):
+        return False
 
 
 def en_mantenimiento():
@@ -612,9 +622,12 @@ def _botones_progreso(paused: bool):
 
 
 async def _render_progress(job: Job):
-    if job.stage == "descargando":
+    if job.stage in ("descargando", "enviando"):
         s = job.stats
-        title = "⏸ ᴘᴀᴜꜱᴀᴅᴏ" if job.paused else "📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ"
+        uploading = job.stage == "enviando"
+        title = "📤 ᴇɴᴠɪᴀɴᴅᴏ" if uploading else (
+            "⏸ ᴘᴀᴜꜱᴀᴅᴏ" if job.paused else "📥 ᴅᴇꜱᴄᴀʀɢᴀɴᴅᴏ"
+        )
         lineas = [
             f"📁 {{mono:{job.name}}}",
             f"🎯 Calidad final: {job.calidad}ᴘ",
@@ -624,14 +637,14 @@ async def _render_progress(job: Job):
             f"📦 {fmt_size(s.get('done', 0))} / {fmt_size(s.get('total', 0))}",
             f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
         ]
-        if job.paused:
+        if job.paused and not uploading:
             lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ. Has perdido tu turno.")
         lineas += ["", CREATOR_TAG]
         try:
             await job.msg.edit(card(title, lineas), parse_mode="html",
-                               buttons=_botones_progreso(job.paused))
-        except Exception:
-            pass
+                               buttons=None if uploading else _botones_progreso(job.paused))
+        except Exception as e:
+            log.debug("No se pudo actualizar el progreso de %s: %s", job.stage, e)
 
     elif job.stage == "comprimiendo":
         s = job.stats
@@ -641,8 +654,11 @@ async def _render_progress(job: Job):
             f"🎚 Bitrate: {s.get('br', 0)}kbps",
             f"{{mono:{barra(s.get('pct', 0))}}}  {s.get('pct', 0):.1f}%",
             "",
-            f"📦 {fmt_size(s.get('done_bytes', 0))} / {fmt_size(job.size)}",
-            f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ {s.get('eta', 0)}s",
+            f"📦 Salida: {fmt_size(s.get('done_bytes', 0))}",
+            f"📁 Original: {fmt_size(job.size)}",
+            f"🎞 {fmt_dur(s.get('processed', 0))} / {fmt_dur(s.get('duration', 0))}",
+            f"⚡ {s.get('speed', 0):.2f} MB/s · ⏱ Restante: {s.get('eta', 0)}s",
+            f"🔁 Intento {s.get('attempt', 1)} / {s.get('attempts', 1)}",
         ]
         if job.paused:
             lineas.insert(-1, "⏸ ᴘᴀᴜꜱᴀᴅᴏ. Has perdido tu turno.")
@@ -650,8 +666,8 @@ async def _render_progress(job: Job):
         try:
             await job.msg.edit(card(title, lineas), parse_mode="html",
                                buttons=_botones_progreso(job.paused))
-        except Exception:
-            pass
+        except Exception as e:
+            log.debug("No se pudo actualizar el progreso de compresión: %s", e)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -705,7 +721,7 @@ async def descargar_con_pausa(job: Job, message, path):
 async def comprimir(job: Job, entrada, salida, calidad, dims):
     dims_out = calcular_dims(calidad, dims)
     size_in = os.path.getsize(entrada)
-    dur_total = duracion_video(entrada)
+    dur_total = await asyncio.to_thread(duracion_video, entrada)
     intentos = INTENTOS.get(calidad, INTENTOS[480])
 
     for i, (br, preset, br_a, mono) in enumerate(intentos):
@@ -714,7 +730,12 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         if job.skipped:
             raise JobSkipped()
 
-        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-i", entrada]
+        job.stats = {"pct": 0, "done_bytes": 0, "br": br, "speed": 0, "eta": 0,
+                     "processed": 0, "duration": dur_total,
+                     "attempt": i + 1, "attempts": len(intentos)}
+        await _render_progress(job)
+        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-nostats",
+               "-stats_period", "1", "-progress", "pipe:1", "-i", entrada]
         if dims_out:
             cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}:flags=bicubic"]
         cmd += [
@@ -734,54 +755,73 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         cmd += ["-movflags", "+faststart", "-max_muxing_queue_size", "4096", salida]
 
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         job.ffmpeg_proc = proc
-        inicio = time.time()
-        ultimo = [0.0]
+        inicio = time.monotonic()
+        error_tail = bytearray()
+
+        async def leer_errores():
+            # Drenar stderr evita que FFmpeg se bloquee si se llena la tubería.
+            while True:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
+                    break
+                error_tail.extend(chunk)
+                del error_tail[:-8192]
 
         async def lector():
+            datos = {}
             while True:
-                try:
-                    linea = await proc.stderr.readline()
-                    if not linea:
-                        break
-                    t = linea.decode(errors="ignore").strip()
-                    if not t.startswith("out_time_ms="):
-                        continue
-                    try:
-                        ms = int(t.split("=", 1)[1])
-                    except ValueError:
-                        continue
-                    now = time.time()
-                    if dur_total > 0 and now - ultimo[0] >= 1.0:
-                        ultimo[0] = now
-                        pct = min(100.0, (ms / 1_000_000) / dur_total * 100)
-                        elapsed = max(0.001, now - inicio)
-                        bytes_proc = size_in * (pct / 100)
-                        speed = bytes_proc / 1024 / 1024 / elapsed
-                        restante = size_in - bytes_proc
-                        eta = int(restante / (bytes_proc / elapsed)) if bytes_proc > 0 else 0
-                        job.stats = {"pct": pct, "done_bytes": bytes_proc, "br": br,
-                                     "speed": speed, "eta": eta}
-                        if not job.paused:
-                            await _render_progress(job)
-                except Exception:
+                linea = await proc.stdout.readline()
+                if not linea:
                     break
+                key, sep, value = linea.decode(errors="replace").strip().partition("=")
+                if not sep:
+                    continue
+                datos[key] = value
+                if key != "progress":
+                    continue
+                try:
+                    # Ambos campos de FFmpeg están expresados en microsegundos.
+                    raw_time = datos.get("out_time_us", datos.get("out_time_ms", "0"))
+                    processed = max(0.0, int(raw_time) / 1_000_000)
+                except (TypeError, ValueError):
+                    processed = job.stats.get("processed", 0)
+                try:
+                    bytes_out = max(0, int(datos.get("total_size", "0")))
+                except (TypeError, ValueError):
+                    bytes_out = os.path.getsize(salida) if os.path.exists(salida) else 0
+                elapsed = max(0.001, time.monotonic() - inicio)
+                encoded = min(processed, dur_total) if dur_total > 0 else processed
+                # Reservar 100% para cuando el proceso y la validación terminen bien.
+                pct = min(99.9, encoded / dur_total * 100) if dur_total > 0 else 0
+                eta = int(max(0, dur_total - encoded) * elapsed / encoded) if encoded > 0 else 0
+                job.stats.update({"pct": pct, "done_bytes": bytes_out, "br": br,
+                                  "speed": bytes_out / 1024 / 1024 / elapsed, "eta": eta,
+                                  "processed": encoded, "duration": dur_total})
+                datos.clear()
+                if not job.paused and not job.cancelled and not job.skipped:
+                    await _render_progress(job)
 
         reader = asyncio.create_task(lector())
+        error_reader = asyncio.create_task(leer_errores())
         
         try:
             await asyncio.wait_for(proc.wait(), timeout=7200)
         except asyncio.TimeoutError:
-            proc.kill()
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
             raise RuntimeError("FFmpeg colgado (tardó demasiado tiempo)")
         except asyncio.CancelledError:
-            proc.kill()
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
             raise
-            
-        await reader
-        job.ffmpeg_proc = None
+        finally:
+            await asyncio.gather(reader, error_reader)
+            job.ffmpeg_proc = None
 
         if job.cancelled:
             raise asyncio.CancelledError()
@@ -789,6 +829,8 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
             raise JobSkipped()
 
         if proc.returncode != 0:
+            log.error("FFmpeg intento %s falló: %s", i + 1,
+                      error_tail.decode(errors="replace"))
             if i == len(intentos) - 1:
                 raise RuntimeError(f"ffmpeg falló (código {proc.returncode})")
             continue
@@ -807,6 +849,11 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
             continue
 
         if size_out < size_in * 0.85 or i == len(intentos) - 1:
+            elapsed = max(0.001, time.monotonic() - inicio)
+            job.stats.update({"pct": 100, "done_bytes": size_out, "br": br, "eta": 0,
+                              "speed": size_out / 1024 / 1024 / elapsed,
+                              "processed": dur_total, "duration": dur_total})
+            await _render_progress(job)
             return size_out, br
 
     raise RuntimeError("No se pudo comprimir el video")
@@ -933,9 +980,30 @@ async def ejecutar_item(job: Job):
         CREATOR_TAG,
     ])
 
+    job.stage = "enviando"
+    job.stats = {"pct": 0, "done": 0, "total": size_out, "speed": 0, "eta": 0}
+    await _render_progress(job)
+    upload_started = time.monotonic()
+    last_upload_update = 0.0
+
+    async def upload_progress(done, total):
+        nonlocal last_upload_update
+        now = time.monotonic()
+        if now - last_upload_update < 1.0 and done < total:
+            return
+        last_upload_update = now
+        elapsed = max(0.001, now - upload_started)
+        speed = done / elapsed
+        job.stats = {"pct": min(100.0, done / total * 100) if total else 0,
+                     "done": done, "total": total,
+                     "speed": speed / 1024 / 1024,
+                     "eta": int(max(0, total - done) / speed) if speed else 0}
+        await _render_progress(job)
+
     try:
         sent = await bot.send_file(chat_id, salida, caption=caption,
-                                    parse_mode="html", supports_streaming=True)
+                                  parse_mode="html", supports_streaming=True,
+                                  progress_callback=upload_progress)
         try:
             await job.msg.delete()
         except Exception:
@@ -1683,7 +1751,7 @@ async def cb_adm_list(event):
         await event.answer("Solo admin.", alert=True)
         return
     lineas = [f"👑 Dueño: {ADMIN_ID}" if ADMIN_ID else "👑 Dueño: (no configurado)", ""]
-    admins = _stats.get("admins", [])
+    admins = [a for a in admin_ids() if a != ADMIN_ID]
     if admins:
         lineas.append(f"🛡 Admins ({len(admins)}):")
         for a in admins:
@@ -1707,7 +1775,7 @@ async def cb_adm_stats(event):
     await event.edit(
         card("📊 ꜱᴛᴀᴛꜱ ɢʟᴏʙᴀʟᴇꜱ", [
             f"👥 Usuarios: {len(_stats['users'])}",
-            f"🛡 Admins: {len(_stats.get('admins', []))}",
+            f"🛡 Admins: {len(admin_ids())}",
             f"⚙️ Operaciones: {total_ops}",
             f"📦 Subido: {fmt_size(total_orig)}",
             f"📉 Comprimido: {fmt_size(total_comp)}",
@@ -1726,7 +1794,7 @@ async def cb_adm_registros(event):
         return
     
     users = _stats.get("users", {})
-    admins = _stats.get("admins", [])
+    admins = [a for a in admin_ids() if a != ADMIN_ID]
     
     lineas = [
         f"👥 Usuarios totales: {len(users)}",
@@ -1799,7 +1867,7 @@ async def admin_state_input(event):
                 await event.respond("Ese ya es el dueño.")
                 del admin_states[uid]
                 return
-            if new_id in admins:
+            if es_admin(new_id):
                 await event.respond("Ya es admin.")
                 del admin_states[uid]
                 return
@@ -1809,6 +1877,10 @@ async def admin_state_input(event):
         else:
             if new_id == ADMIN_ID:
                 await event.respond("No puedes quitar al dueño.")
+                del admin_states[uid]
+                return
+            if new_id in EXTRA_ADMIN_IDS:
+                await event.respond("Ese admin está configurado en el repositorio. Para quitarlo, modifica EXTRA_ADMIN_IDS.")
                 del admin_states[uid]
                 return
             if new_id not in admins:
@@ -1870,7 +1942,7 @@ async def user_state_input(event):
             CREATOR_TAG
         ])
         
-        admins_list = [ADMIN_ID] + _stats.get("admins", [])
+        admins_list = admin_ids()
         enviado = False
         for adm in admins_list:
             if not adm: continue
