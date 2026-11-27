@@ -20,6 +20,7 @@ import subprocess
 import time
 from pathlib import Path
 from telethon import TelegramClient, Button, events
+from telethon.tl.types import DocumentAttributeVideo
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("bot")
@@ -385,6 +386,20 @@ def validar_video(path):
                 return False
         return True
     except Exception:
+        return False
+
+
+def crear_miniatura(video, thumb):
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-ss", "1", "-i", video, "-frames:v", "1",
+             "-vf", "scale=320:-2", "-q:v", "2", thumb],
+            capture_output=True, text=True, timeout=30,
+        )
+        return r.returncode == 0 and os.path.exists(thumb) and os.path.getsize(thumb) > 0
+    except Exception as e:
+        log.warning("No se pudo crear miniatura: %s", e)
         return False
 
 
@@ -980,6 +995,20 @@ async def ejecutar_item(job: Job):
         CREATOR_TAG,
     ])
 
+    # Telegram no siempre detecta correctamente duración y miniatura de un
+    # MP4 recién generado. Declaramos los atributos del video y adjuntamos
+    # una miniatura JPEG creada desde un fotograma real.
+    video_duration = max(1, int(round(await asyncio.to_thread(duracion_video, salida))))
+    video_dims = await asyncio.to_thread(obtener_dimensiones, salida) or (0, 0)
+    thumb_path = os.path.join(carpeta, "thumb.jpg")
+    thumb = thumb_path if await asyncio.to_thread(crear_miniatura, salida, thumb_path) else None
+    video_attributes = [DocumentAttributeVideo(
+        duration=video_duration,
+        w=video_dims[0],
+        h=video_dims[1],
+        supports_streaming=True,
+    )]
+
     job.stage = "enviando"
     job.stats = {"pct": 0, "done": 0, "total": size_out, "speed": 0, "eta": 0}
     await _render_progress(job)
@@ -1003,6 +1032,7 @@ async def ejecutar_item(job: Job):
     try:
         sent = await bot.send_file(chat_id, salida, caption=caption,
                                   parse_mode="html", supports_streaming=True,
+                                  attributes=video_attributes, thumb=thumb,
                                   progress_callback=upload_progress)
         try:
             await job.msg.delete()
