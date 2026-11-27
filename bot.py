@@ -1089,7 +1089,7 @@ async def broadcast_all(texto, botones=None):
 BTN_TOP = sc("📊 Top")
 BTN_HIST = sc("📜 Historial")
 BTN_COLA = sc("⏳ Cola")
-BTN_ENVIAR = sc("📤 Enviar video")
+BTN_ENVIAR = sc("🗜️ Comprimir")
 BTN_SOPORTE = sc("📩 Soporte")
 KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR, BTN_SOPORTE}
 
