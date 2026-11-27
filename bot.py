@@ -1842,6 +1842,38 @@ async def cb_adm_broadcast(event):
     )
 
 
+@bot.on(events.CallbackQuery(pattern=rb"^support_reply:(\d+)$"))
+async def cb_support_reply(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+
+    match = re.match(rb"^support_reply:(\d+)$", event.data or b"")
+    if not match:
+        await event.answer("Solicitud inválida.", alert=True)
+        return
+
+    target_id = int(match.group(1))
+    admin_states[event.sender_id] = {
+        "action": "support_reply",
+        "target_id": target_id,
+    }
+    await event.answer()
+    await event.edit(
+        card("↩️ ʀᴇꜱᴘᴜᴇꜱᴛᴀ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
+            f"🆔 Usuario: {target_id}",
+            "",
+            "Escribe tu respuesta y se enviará",
+            "solamente a ese usuario.",
+            "",
+            "Envía /cancelar para abortar.",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+    )
+
+
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.sender_id in admin_states))
 async def admin_state_input(event):
@@ -1891,6 +1923,31 @@ async def admin_state_input(event):
             save_stats()
             await event.respond(f"✅ Admin removido: {new_id}", buttons=main_kb())
         del admin_states[uid]
+        return
+
+    if action == "support_reply":
+        target_id = int(state["target_id"])
+        del admin_states[uid]
+        try:
+            await bot.send_message(
+                target_id,
+                card("📩 ʀᴇꜱᴘᴜᴇꜱᴛᴀ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
+                    text,
+                    "",
+                    CREATOR_TAG,
+                ]),
+                parse_mode="html",
+            )
+            await event.respond(
+                f"✅ Respuesta enviada solamente al usuario {target_id}.",
+                buttons=main_kb(),
+            )
+        except Exception as e:
+            log.warning("No se pudo enviar respuesta de soporte a %s: %s", target_id, e)
+            await event.respond(
+                "❌ No se pudo enviar la respuesta. El usuario quizá bloqueó el bot.",
+                buttons=main_kb(),
+            )
         return
 
     if action == "broadcast":
@@ -1948,7 +2005,15 @@ async def user_state_input(event):
         for adm in admins_list:
             if not adm: continue
             try:
-                await bot.send_message(adm, aviso_admin, parse_mode="html")
+                await bot.send_message(
+                    adm,
+                    aviso_admin,
+                    parse_mode="html",
+                    buttons=[[Button.inline(
+                        "↩️ ʀᴇꜱᴘᴏɴᴅᴇʀ",
+                        f"support_reply:{uid}".encode(),
+                    )]],
+                )
                 enviado = True
             except Exception:
                 pass
