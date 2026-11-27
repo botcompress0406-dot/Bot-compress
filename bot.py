@@ -1133,8 +1133,7 @@ def main_kb(user_id=None):
          Button.text(BTN_ENVIAR)],
         [Button.text(BTN_SOPORTE)],
     ]
-    if user_id is not None and es_admin(user_id):
-        keyboard.append([Button.text(BTN_ADMIN)])
+    keyboard.append([Button.text(BTN_ADMIN)])
     return keyboard
 
 
