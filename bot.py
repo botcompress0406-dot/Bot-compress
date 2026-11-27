@@ -1,3 +1,4 @@
+"""
 =============================================================================
    VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT (VERSIÓN ESTABLE)
    - Soporte integrado (mensajes directos a admins)
