@@ -53,7 +53,7 @@ class JobSkipped(Exception):
 # ═══════════════════════════════════════════════════════════════
 STATS_FILE = Path("stats.json")
 _stats_lock = asyncio.Lock()
-_stats = {"users": {}, "historial": [], "admins": [], "mantenimiento": False}
+_stats = {"users": {}, "historial": [], "admins": [], "baneados": {}, "mantenimiento": False}
 
 
 def _load_stats():
@@ -63,11 +63,12 @@ def _load_stats():
             data.setdefault("users", {})
             data.setdefault("historial", [])
             data.setdefault("admins", [])
+            data.setdefault("baneados", {})
             data.setdefault("mantenimiento", False)
             return data
         except Exception as e:
             log.warning(f"No se pudo leer stats.json: {e}")
-    return {"users": {}, "historial": [], "admins": [], "mantenimiento": False}
+    return {"users": {}, "historial": [], "admins": [], "baneados": {}, "mantenimiento": False}
 
 
 _stats = _load_stats()
@@ -95,6 +96,37 @@ def es_admin(user_id):
         return int(user_id) in admin_ids()
     except (TypeError, ValueError):
         return False
+
+
+def esta_bloqueado(user_id):
+    """Indica si el usuario está bloqueado; los administradores siempre pasan."""
+    if not user_id or es_admin(user_id):
+        return False
+    return str(user_id) in _stats.get("baneados", {})
+
+
+async def resolver_usuario(identificador):
+    """Resuelve un ID o @username usando registros locales y Telegram."""
+    valor = (identificador or "").strip()
+    if valor.startswith("@"):
+        valor = valor[1:]
+    if valor.isdigit():
+        uid = int(valor)
+        dato = _stats.get("users", {}).get(str(uid), {})
+        return uid, dato.get("name", ""), dato.get("username", "")
+    if not re.fullmatch(r"[A-Za-z0-9_]{4,32}", valor):
+        return None
+    try:
+        entidad = await bot.get_entity("@" + valor)
+        uid = int(entidad.id)
+        nombre = " ".join(filter(None, [getattr(entidad, "first_name", ""),
+                                         getattr(entidad, "last_name", "")]))
+        return uid, nombre, getattr(entidad, "username", "") or valor
+    except Exception:
+        for uid, dato in _stats.get("users", {}).items():
+            if (dato.get("username") or "").lstrip("@").lower() == valor.lower():
+                return int(uid), dato.get("name", ""), dato.get("username", "")
+    return None
 
 
 def en_mantenimiento():
@@ -1140,6 +1172,20 @@ def main_kb(user_id=None):
 user_states = {}
 _ultimos_start = {}
 
+
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and esta_bloqueado(e.sender_id)))
+async def usuario_bloqueado(event):
+    await event.respond("🚫 Tu acceso a este bot está bloqueado.")
+    raise events.StopPropagation
+
+
+@bot.on(events.CallbackQuery(
+    func=lambda e: e.is_private and esta_bloqueado(e.sender_id)))
+async def callback_usuario_bloqueado(event):
+    await event.answer("🚫 Tu acceso a este bot está bloqueado.", alert=True)
+    raise events.StopPropagation
+
 # ═══════════════════════════════════════════════════════════════
 #  /start
 # ═══════════════════════════════════════════════════════════════
@@ -1685,6 +1731,9 @@ async def cmd_admin(event):
             )],
             [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
              Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
+            [Button.inline("🚫 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
+             Button.inline("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
+            [Button.inline("📋 ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
             [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
              Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
             [Button.inline("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
@@ -1741,6 +1790,9 @@ async def cb_adm_mant(event):
             )],
             [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
              Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
+            [Button.inline("🚫 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
+             Button.inline("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
+            [Button.inline("📋 ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
             [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
              Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
             [Button.inline("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
@@ -1792,6 +1844,67 @@ async def cb_adm_del(event):
         ]),
         parse_mode="html",
     )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_ban$"))
+async def cb_adm_ban(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    admin_states[event.sender_id] = {"action": "ban_user"}
+    await event.answer()
+    await event.edit(
+        card("🚫 ʙʟᴏǫᴜᴇᴀʀ ᴜꜱᴜᴀʀɪᴏ", [
+            "Envíame el ID numérico o @username.",
+            "Ese usuario no podrá usar el bot.",
+            "Los admins no se pueden bloquear.",
+            "",
+            "Envía /cancelar para abortar.",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_unban$"))
+async def cb_adm_unban(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    admin_states[event.sender_id] = {"action": "unban_user"}
+    await event.answer()
+    await event.edit(
+        card("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ ᴜꜱᴜᴀʀɪᴏ", [
+            "Envíame el ID numérico o @username.",
+            "El usuario podrá volver a usar el bot.",
+            "",
+            "Envía /cancelar para abortar.",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^adm_banned$"))
+async def cb_adm_banned(event):
+    if not es_admin(event.sender_id):
+        await event.answer("Solo admin.", alert=True)
+        return
+    baneados = _stats.get("baneados", {})
+    lineas = [f"🚫 Usuarios bloqueados: {len(baneados)}", ""]
+    if baneados:
+        for uid, dato in list(baneados.items())[:100]:
+            nombre = dato.get("name") or "Sin nombre"
+            username = dato.get("username")
+            cuenta = f"@{username}" if username else "sin username"
+            lineas.append(f"• {nombre} · {cuenta} · {uid}")
+    else:
+        lineas.append("No hay usuarios bloqueados.")
+    lineas += ["", CREATOR_TAG]
+    await event.answer()
+    await event.edit(card("🚫 ᴜꜱᴜᴀʀɪᴏꜱ ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", lineas), parse_mode="html")
 
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_list$"))
@@ -1971,6 +2084,51 @@ async def admin_state_input(event):
             admins.remove(new_id)
             save_stats()
             await event.respond(f"✅ Admin removido: {new_id}", buttons=main_kb(event.sender_id))
+        del admin_states[uid]
+        return
+
+    if action in ("ban_user", "unban_user"):
+        if text == "/cancelar":
+            del admin_states[uid]
+            await event.respond("✅ Cancelado.", buttons=main_kb(event.sender_id))
+            return
+        objetivo = await resolver_usuario(text)
+        if not objetivo:
+            await event.respond("❌ No encontré ese usuario. Envía un ID o @username válido.")
+            return
+        target_id, nombre, username = objetivo
+        baneados = _stats.setdefault("baneados", {})
+        key = str(target_id)
+        if action == "ban_user":
+            if es_admin(target_id):
+                await event.respond("❌ No se puede bloquear a un administrador.")
+                del admin_states[uid]
+                return
+            if key in baneados:
+                await event.respond("Ese usuario ya está bloqueado.", buttons=main_kb(event.sender_id))
+                del admin_states[uid]
+                return
+            baneados[key] = {
+                "name": nombre or "Sin nombre",
+                "username": username or "",
+                "ts": time.time(),
+            }
+            save_stats()
+            await event.respond(
+                f"🚫 Usuario bloqueado: {nombre or username or target_id} ({target_id})",
+                buttons=main_kb(event.sender_id),
+            )
+        else:
+            if key not in baneados:
+                await event.respond("Ese usuario no está bloqueado.", buttons=main_kb(event.sender_id))
+                del admin_states[uid]
+                return
+            del baneados[key]
+            save_stats()
+            await event.respond(
+                f"✅ Usuario desbloqueado: {nombre or username or target_id} ({target_id})",
+                buttons=main_kb(event.sender_id),
+            )
         del admin_states[uid]
         return
 
