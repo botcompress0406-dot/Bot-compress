@@ -1913,7 +1913,8 @@ async def admin_state_input(event):
 
 
 @bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.is_private and e.sender_id in user_states))
+    func=lambda e: e.is_private and e.sender_id in user_states
+    and e.raw_text not in KB_TEXTS))
 async def user_state_input(event):
     uid = event.sender_id
     state = user_states[uid]
