@@ -1969,28 +1969,10 @@ async def user_state_input(event):
     and e.sender_id not in admin_states
     and e.sender_id not in user_states))
 async def texto(event):
-    if en_mantenimiento() and not es_admin(event.sender_id):
-        await event.respond(
-            card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
-                "El bot está en mantenimiento.",
-                "Por ahora vuelve más tarde.",
-                "",
-                "🔔 Se te avisará cuando esté listo.",
-                "",
-                CREATOR_TAG,
-            ]),
-            parse_mode="html",
-        )
-        return
-    await event.respond(
-        card("📹 ᴇɴᴠɪᴀ ᴜɴ ᴠɪᴅᴇᴏ", [
-            "Envíame un video para empezar.",
-            "O usa los botones de abajo.",
-            "",
-            CREATOR_TAG,
-        ]),
-        parse_mode="html", buttons=main_kb(),
-    )
+    # No responder a texto libre: evita enviar automáticamente el mensaje
+    # “Envía un video para empezar”. Los botones y el flujo de Soporte tienen
+    # sus propios manejadores y siguen funcionando normalmente.
+    return
 
 
 # ═══════════════════════════════════════════════════════════════
