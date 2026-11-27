@@ -1121,17 +1121,21 @@ BTN_HIST = sc("📜 Historial")
 BTN_COLA = sc("⏳ Cola")
 BTN_ENVIAR = sc("🗜️ Comprimir")
 BTN_SOPORTE = sc("📩 Soporte")
-KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR, BTN_SOPORTE}
+BTN_ADMIN = "👤 Admin Panel"
+KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR, BTN_SOPORTE, BTN_ADMIN}
 
 
-def main_kb():
-    return [
+def main_kb(user_id=None):
+    keyboard = [
         [Button.text(BTN_TOP, resize=True, persistent=True),
          Button.text(BTN_HIST)],
         [Button.text(BTN_COLA),
          Button.text(BTN_ENVIAR)],
         [Button.text(BTN_SOPORTE)],
     ]
+    if user_id is not None and es_admin(user_id):
+        keyboard.append([Button.text(BTN_ADMIN)])
+    return keyboard
 
 
 user_states = {}
@@ -1187,7 +1191,7 @@ async def cmd_start(event):
         CREATOR_TAG,
     ]
     await event.respond(card("🎬 ᴠɪᴅᴇᴏ ᴄᴏᴍᴘʀᴇꜱꜱᴏʀ", lineas),
-                        parse_mode="html", buttons=main_kb())
+                        parse_mode="html", buttons=main_kb(event.sender_id))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1216,7 +1220,7 @@ async def kb_enviar(event):
             CREATOR_TAG,
         ]),
         parse_mode="html",
-        buttons=main_kb(),
+        buttons=main_kb(event.sender_id),
     )
 
 
@@ -1233,8 +1237,17 @@ async def kb_soporte(event):
             "",
             CREATOR_TAG,
         ]),
-        parse_mode="html", buttons=main_kb()
+        parse_mode="html", buttons=main_kb(event.sender_id)
     )
+
+
+@bot.on(events.NewMessage(incoming=True,
+    func=lambda e: e.is_private and e.raw_text == BTN_ADMIN))
+async def kb_admin_panel(event):
+    if not es_admin(event.sender_id):
+        await event.respond("❌ acceso denegado ❌")
+        return
+    await cmd_admin(event)
 
 
 @bot.on(events.NewMessage(incoming=True,
@@ -1259,7 +1272,7 @@ async def kb_top(event):
             lineas.append(f"   📦 {fmt_size(u.get('total_original', 0))} · {u.get('count', 0)}×")
         lineas += ["", CREATOR_TAG]
         texto = card("📊 ᴛᴏᴘ ᴜꜱᴏ", lineas)
-    await event.respond(texto, parse_mode="html", buttons=main_kb())
+    await event.respond(texto, parse_mode="html", buttons=main_kb(event.sender_id))
 
 
 @bot.on(events.NewMessage(incoming=True,
@@ -1272,7 +1285,7 @@ async def kb_hist(event):
     if not items:
         await event.respond(
             card(titulo, ["Sin compresiones registradas.", "", CREATOR_TAG]),
-            parse_mode="html", buttons=main_kb(),
+            parse_mode="html", buttons=main_kb(event.sender_id),
         )
         return
 
@@ -1506,7 +1519,7 @@ async def recibir(event):
                 "",
                 CREATOR_TAG,
             ]),
-            parse_mode="html", buttons=main_kb(),
+            parse_mode="html", buttons=main_kb(event.sender_id),
         )
         return
 
@@ -1914,7 +1927,7 @@ async def admin_state_input(event):
 
     if text == "/cancelar":
         del admin_states[uid]
-        await event.respond("✅ Cancelado.", buttons=main_kb())
+        await event.respond("✅ Cancelado.", buttons=main_kb(event.sender_id))
         return
 
     if action in ("add_admin", "del_admin"):
@@ -1935,7 +1948,7 @@ async def admin_state_input(event):
                 return
             admins.append(new_id)
             save_stats()
-            await event.respond(f"✅ Admin agregado: {new_id}", buttons=main_kb())
+            await event.respond(f"✅ Admin agregado: {new_id}", buttons=main_kb(event.sender_id))
         else:
             if new_id == ADMIN_ID:
                 await event.respond("No puedes quitar al dueño.")
@@ -1951,7 +1964,7 @@ async def admin_state_input(event):
                 return
             admins.remove(new_id)
             save_stats()
-            await event.respond(f"✅ Admin removido: {new_id}", buttons=main_kb())
+            await event.respond(f"✅ Admin removido: {new_id}", buttons=main_kb(event.sender_id))
         del admin_states[uid]
         return
 
@@ -1970,13 +1983,13 @@ async def admin_state_input(event):
             )
             await event.respond(
                 f"✅ Respuesta enviada solamente al usuario {target_id}.",
-                buttons=main_kb(),
+                buttons=main_kb(event.sender_id),
             )
         except Exception as e:
             log.warning("No se pudo enviar respuesta de soporte a %s: %s", target_id, e)
             await event.respond(
                 "❌ No se pudo enviar la respuesta. El usuario quizá bloqueó el bot.",
-                buttons=main_kb(),
+                buttons=main_kb(event.sender_id),
             )
         return
 
@@ -2010,7 +2023,7 @@ async def user_state_input(event):
 
     if text == "/cancelar":
         del user_states[uid]
-        await event.respond("✅ Cancelado.", buttons=main_kb())
+        await event.respond("✅ Cancelado.", buttons=main_kb(event.sender_id))
         return
 
     if action == "support":
@@ -2049,9 +2062,9 @@ async def user_state_input(event):
                 pass
         
         if enviado:
-            await event.respond("✅ Tu mensaje ha sido enviado al soporte.", buttons=main_kb())
+            await event.respond("✅ Tu mensaje ha sido enviado al soporte.", buttons=main_kb(event.sender_id))
         else:
-            await event.respond("❌ No se pudo enviar el mensaje (no hay admins disponibles).", buttons=main_kb())
+            await event.respond("❌ No se pudo enviar el mensaje (no hay admins disponibles).", buttons=main_kb(event.sender_id))
         return
 
 
