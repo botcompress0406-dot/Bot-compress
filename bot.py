@@ -1138,12 +1138,19 @@ def main_kb(user_id=None):
 
 
 user_states = {}
+_ultimos_start = {}
 
 # ═══════════════════════════════════════════════════════════════
 #  /start
 # ═══════════════════════════════════════════════════════════════
-@bot.on(events.NewMessage(incoming=True, pattern=r"^/start"))
+@bot.on(events.NewMessage(incoming=True, pattern=r"^/start(?:\s|$)"))
 async def cmd_start(event):
+    ahora = time.monotonic()
+    anterior = _ultimos_start.get(event.sender_id, 0)
+    if ahora - anterior < 3:
+        return
+    _ultimos_start[event.sender_id] = ahora
+
     sender = await event.get_sender()
     nombre = (getattr(sender, "first_name", None) or "").strip()
     apellido = (getattr(sender, "last_name", None) or "").strip()
