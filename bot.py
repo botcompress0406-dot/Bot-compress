@@ -29,8 +29,8 @@ API_ID = 37017516
 API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
 BOT_TOKEN = "9226898275:AAG_BO4w8rO6mw16xKmYJn32tSmhuKdgS6w"
 
-ADMIN_ID = 8935843354  # ← dueño: Niurca
-EXTRA_ADMIN_IDS = (7935796405,)
+ADMIN_ID = 7935796405  # ← dueño: Niurca
+EXTRA_ADMIN_IDS = (8935843354,)
 
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
 videos = {}
@@ -43,7 +43,7 @@ INTENTOS = {
     720:  [(1600, "ultrafast", 96, False),(1100, "superfast", 96, False),(800, "superfast", 64, False)],
     1080: [(3000, "ultrafast", 128, False),(2000, "superfast", 96, False),(1500, "superfast", 96, False)],
 }
-CREATOR_TAG = "🚀 ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
+CREATOR_TAG = "ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
 
 class JobSkipped(Exception):
     pass
@@ -1153,7 +1153,7 @@ BTN_HIST = sc("📜 Historial")
 BTN_COLA = sc("⏳ Cola")
 BTN_ENVIAR = sc("🗜️ Comprimir")
 BTN_SOPORTE = sc("📩 Soporte")
-BTN_ADMIN = "👤 Admin Panel"
+BTN_ADMIN = "👤 ᴀᴅᴍɪɴ ᴘᴀɴᴇʟ"
 KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR, BTN_SOPORTE, BTN_ADMIN}
 
 
@@ -1176,14 +1176,14 @@ _ultimos_start = {}
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and esta_bloqueado(e.sender_id)))
 async def usuario_bloqueado(event):
-    await event.respond("🚫 Tu acceso a este bot está bloqueado.")
+    await event.respond("🚫 Tu acceso a este bot está baneado.")
     raise events.StopPropagation
 
 
 @bot.on(events.CallbackQuery(
     func=lambda e: e.is_private and esta_bloqueado(e.sender_id)))
 async def callback_usuario_bloqueado(event):
-    await event.answer("🚫 Tu acceso a este bot está bloqueado.", alert=True)
+    await event.answer("🚫 Tu acceso a este bot está baneado", alert=True)
     raise events.StopPropagation
 
 # ═══════════════════════════════════════════════════════════════
@@ -1213,7 +1213,7 @@ async def cmd_start(event):
         await event.respond(
             card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
                 f"👤 {display}",
-                f"🆔 {uid}",
+                f"🆔 {{mono:{uid}}}",
                 "",
                 "El bot está en mantenimiento.",
                 "Por ahora vuelve más tarde.",
@@ -1231,7 +1231,7 @@ async def cmd_start(event):
     ]
     if username:
         lineas.append(f"🔗 @{username}")
-    lineas.append(f"🆔 {uid}")
+    lineas.append(f"🆔 {{mono:{uid}}}")
     lineas += [
         "",
         "👋 ¡Hola! Envíame un video y",
@@ -1726,18 +1726,18 @@ async def cmd_admin(event):
         parse_mode="html",
         buttons=[
             [Button.inline(
-                "🔧 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ." if mant else "🔧 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ.",
+                "🔴 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ" if mant else "🟢 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ",
                 b"adm_mant_toggle"
             )],
             [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
              Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
-            [Button.inline("🚫 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
+            [Button.inline("🛑 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
              Button.inline("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
-            [Button.inline("📋 ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
-            [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
+            [Button.inline("🗒️ ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
+            [Button.inline("📋 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍ", b"adm_list"),
              Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
-            [Button.inline("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
-             Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
+            [Button.inline("📝 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
+             Button.inline("📢 ᴀɴᴜɴᴄɪᴀʀ", b"adm_broadcast")],
         ],
     )
 
@@ -1785,18 +1785,18 @@ async def cb_adm_mant(event):
         parse_mode="html",
         buttons=[
             [Button.inline(
-                "🔧 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ." if activo else "🔧 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛ.",
+                "🔴 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ" if activo else "🟢 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ",
                 b"adm_mant_toggle"
             )],
             [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
              Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
-            [Button.inline("🚫 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
+            [Button.inline("🛑 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
              Button.inline("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
-            [Button.inline("📋 ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
-            [Button.inline("📋 ʟɪꜱᴛᴀʀ", b"adm_list"),
+            [Button.inline("🗒️ ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
+            [Button.inline("📋 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍ", b"adm_list"),
              Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
-            [Button.inline("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
-             Button.inline("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", b"adm_broadcast")],
+            [Button.inline("📝 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
+             Button.inline("📢 ᴀɴᴜɴᴄɪᴀʀ", b"adm_broadcast")],
         ],
     )
 
@@ -1855,7 +1855,7 @@ async def cb_adm_ban(event):
     await event.answer()
     await event.edit(
         card("🚫 ʙʟᴏǫᴜᴇᴀʀ ᴜꜱᴜᴀʀɪᴏ", [
-            "Envíame el ID numérico o @username.",
+            "Envíame el ID o @username.",
             "Ese usuario no podrá usar el bot.",
             "Los admins no se pueden bloquear.",
             "",
@@ -1991,7 +1991,7 @@ async def cb_adm_broadcast(event):
     admin_states[event.sender_id] = {"action": "broadcast"}
     await event.answer()
     await event.edit(
-        card("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", [
+        card("📢 ᴀᴠɪѕᴏ", [
             "Envía el mensaje que se mandará a TODOS",
             "los usuarios registrados.",
             "",
@@ -2023,7 +2023,7 @@ async def cb_support_reply(event):
     await event.answer()
     await event.edit(
         card("↩️ ʀᴇꜱᴘᴜᴇꜱᴛᴀ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
-            f"🆔 Usuario: {target_id}",
+            f"🆔 Usuario: {{mono:{target_id}}}",
             "",
             "Escribe tu respuesta y se enviará",
             "solamente a ese usuario.",
@@ -2046,7 +2046,7 @@ async def admin_state_input(event):
 
     if text == "/cancelar":
         del admin_states[uid]
-        await event.respond("✅ Cancelado.", buttons=main_kb(event.sender_id))
+        await event.respond("✓ ᴄᴀɴᴄᴇʟᴀᴅᴏ.", buttons=main_kb(event.sender_id))
         return
 
     if action in ("add_admin", "del_admin"):
@@ -2090,7 +2090,7 @@ async def admin_state_input(event):
     if action in ("ban_user", "unban_user"):
         if text == "/cancelar":
             del admin_states[uid]
-            await event.respond("✅ Cancelado.", buttons=main_kb(event.sender_id))
+            await event.respond("✓ ᴄᴀɴᴄᴇʟᴀᴅᴏ.", buttons=main_kb(event.sender_id))
             return
         objetivo = await resolver_usuario(text)
         if not objetivo:
@@ -2146,7 +2146,7 @@ async def admin_state_input(event):
                 parse_mode="html",
             )
             await event.respond(
-                f"✅ Respuesta enviada solamente al usuario {target_id}.",
+                f"✓ ʀᴇѕᴘᴜᴇѕᴛᴀ ᴇɴᴠɪᴀᴅᴀ ᴀ {{Mono:{target_id}}}.",
                 buttons=main_kb(event.sender_id),
             )
         except Exception as e:
@@ -2163,7 +2163,7 @@ async def admin_state_input(event):
         env, fall = await broadcast_all(text)
         try:
             await status.edit(
-                card("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ ᴛᴇʀᴍɪɴᴀᴅᴏ", [
+                card("📢 ᴀᴠɪѕᴏ ᴛᴇʀᴍɪɴᴀᴅᴏ", [
                     f"✅ Enviados: {env}",
                     f"❌ Fallidos: {fall}",
                     "",
@@ -2187,7 +2187,7 @@ async def user_state_input(event):
 
     if text == "/cancelar":
         del user_states[uid]
-        await event.respond("✅ Cancelado.", buttons=main_kb(event.sender_id))
+        await event.respond("✓ ᴄᴀɴᴄᴇʟᴀᴅᴏ.", buttons=main_kb(event.sender_id))
         return
 
     if action == "support":
@@ -2199,7 +2199,7 @@ async def user_state_input(event):
         aviso_admin = card("📩 ᴍᴇɴꜱᴀᴊᴇ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
             f"👤 De: {nombre}",
             f"🔗 User: {username}",
-            f"🆔 ID: {uid}",
+            f"🆔 ID: {{mono:{uid}}}",
             "",
             "💬 Mensaje:",
             f"{text}",
