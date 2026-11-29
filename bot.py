@@ -1261,7 +1261,11 @@ async def cb_broadcast_reply(event):
     if esta_bloqueado(event.sender_id):
         await event.answer("🚫 Tu acceso a este bot está baneado", alert=True)
         return
-    user_states[event.sender_id] = {"action": "support"}
+    anuncio = getattr(getattr(event, "message", None), "message", "") or ""
+    user_states[event.sender_id] = {
+        "action": "support",
+        "announcement": anuncio[:1200],
+    }
     await event.answer("Escribe tu mensaje para el soporte")
     await event.respond(
         card("📩 ꜱᴏᴘᴏʀᴛᴇ", [
@@ -2286,17 +2290,28 @@ async def user_state_input(event):
         sender = await event.get_sender()
         nombre = (getattr(sender, "first_name", None) or "").strip()
         username = f"@{sender.username}" if getattr(sender, "username", None) else "Sin @"
-        
-        aviso_admin = card("📩 ᴍᴇɴꜱᴀᴊᴇ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
+
+        anuncio = state.get("announcement", "").strip()
+        titulo = "📩 ʀᴇꜱᴘᴜᴇꜱᴛᴀ ᴀ ᴀɴᴜɴᴄɪᴏ" if anuncio else "📩 ᴍᴇɴꜱᴀᴊᴇ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ"
+        lineas_aviso = [
             f"👤 De: {nombre}",
             f"🔗 User: {username}",
             f"🆔 ID: {{mono:{uid}}}",
+        ]
+        if anuncio:
+            lineas_aviso += [
+                "",
+                "📣 Anuncio al que responde:",
+                anuncio,
+            ]
+        lineas_aviso += [
             "",
             "💬 Mensaje:",
             f"{text}",
             "",
-            CREATOR_TAG
-        ])
+            CREATOR_TAG,
+        ]
+        aviso_admin = card(titulo, lineas_aviso)
         
         admins_list = admin_ids()
         enviado = False
