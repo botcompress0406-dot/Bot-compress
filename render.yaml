@@ -3,4 +3,5 @@ services:
     name: bot-compress
     runtime: docker
     plan: free
+    numInstances: 1
     healthCheckPath: /health
