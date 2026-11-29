@@ -25,12 +25,35 @@ from telethon.tl.types import DocumentAttributeVideo
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("bot")
 
-API_ID = 37017516
-API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
-BOT_TOKEN = "9226898275:AAG_BO4w8rO6mw16xKmYJn32tSmhuKdgS6w"
+def _env_int(name, default, minimum=None, maximum=None):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
 
-ADMIN_ID = 7935796405  # ← dueño: Niurca
-EXTRA_ADMIN_IDS = (8935843354,)
+
+API_ID = _env_int("API_ID", 0, minimum=0)
+API_HASH = os.getenv("API_HASH", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+
+ADMIN_ID = 7935796405  # ← valor histórico; se puede sobreescribir por entorno
+EXTRA_ADMIN_IDS = (8935843354,)  # ← valores históricos; se pueden sobreescribir
+
+
+def configured_admin_id():
+    return _env_int("ADMIN_ID", ADMIN_ID, minimum=0)
+
+
+def configured_extra_admin_ids():
+    raw = os.getenv("EXTRA_ADMIN_IDS")
+    if raw is None:
+        return EXTRA_ADMIN_IDS
+    return tuple(int(value.strip()) for value in raw.split(",") if value.strip().isdigit())
 
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
 videos = {}
@@ -44,6 +67,35 @@ INTENTOS = {
     1080: [(3000, "ultrafast", 128, False),(2000, "superfast", 96, False),(1500, "superfast", 96, False)],
 }
 CREATOR_TAG = "ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
+
+# Telegram admite solicitudes de descarga de hasta 512 KiB. Fijarlo
+# explícitamente evita que cambios de versión de Telethon reduzcan el tamaño
+# de cada petición y degraden drásticamente la velocidad en vídeos grandes.
+DOWNLOAD_REQUEST_SIZE = 512 * 1024
+# Aceptar una salida que ya sea claramente menor evita una segunda o tercera
+# codificación completa solo por perseguir una reducción marginal.
+ACCEPTABLE_OUTPUT_RATIO = 0.98
+SCALE_FLAGS = "fast_bilinear"
+
+
+def download_request_size():
+    return _env_int(
+        "DOWNLOAD_REQUEST_SIZE", DOWNLOAD_REQUEST_SIZE,
+        minimum=64 * 1024, maximum=512 * 1024,
+    )
+
+
+def acceptable_output_ratio():
+    try:
+        value = float(os.getenv("ACCEPTABLE_OUTPUT_RATIO", str(ACCEPTABLE_OUTPUT_RATIO)))
+    except (TypeError, ValueError):
+        value = ACCEPTABLE_OUTPUT_RATIO
+    return min(0.999, max(0.50, value))
+
+
+def scale_flags():
+    value = os.getenv("SCALE_FLAGS", SCALE_FLAGS).strip()
+    return value if re.fullmatch(r"[A-Za-z0-9_]+", value) else SCALE_FLAGS
 
 class JobSkipped(Exception):
     pass
@@ -82,10 +134,11 @@ def save_stats():
 
 
 def admin_ids():
-    ids = {int(a) for a in EXTRA_ADMIN_IDS if a}
+    ids = {int(a) for a in configured_extra_admin_ids() if a}
     ids.update(int(a) for a in _stats.get("admins", []) if a)
-    if ADMIN_ID:
-        ids.add(int(ADMIN_ID))
+    owner_id = configured_admin_id()
+    if owner_id:
+        ids.add(int(owner_id))
     return sorted(ids)
 
 
@@ -726,9 +779,15 @@ async def descargar_con_pausa(job: Job, message, path):
     inicio = time.time()
     ultimo = [0.0]
     
-    iterator = bot.iter_download(message.media)
-    
-    with open(path, "wb") as f:
+    # Usar el máximo permitido por Telegram reduce el número de round-trips
+    # para archivos de varios GB sin cargar el vídeo completo en memoria.
+    iterator = bot.iter_download(
+        message.media,
+        request_size=download_request_size(),
+        chunk_size=download_request_size(),
+    )
+
+    with open(path, "wb", buffering=1024 * 1024) as f:
         while True:
             if job.skipped:
                 raise JobSkipped()
@@ -784,7 +843,7 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-nostats",
                "-stats_period", "1", "-progress", "pipe:1", "-i", entrada]
         if dims_out:
-            cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}:flags=bicubic"]
+            cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}:flags={scale_flags()}"]
         cmd += [
             "-map", "0:v:0", "-map", "0:a:0?",
             "-sn", "-dn",
@@ -895,7 +954,7 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
                 raise RuntimeError("Video de salida vacío")
             continue
 
-        if size_out < size_in * 0.85 or i == len(intentos) - 1:
+        if size_out < size_in * acceptable_output_ratio() or i == len(intentos) - 1:
             elapsed = max(0.001, time.monotonic() - inicio)
             job.stats.update({"pct": 100, "done_bytes": size_out, "br": br, "eta": 0,
                               "speed": size_out / 1024 / 1024 / elapsed,
@@ -1912,8 +1971,9 @@ async def cb_adm_list(event):
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
-    lineas = [f"👑 Dueño: {ADMIN_ID}" if ADMIN_ID else "👑 Dueño: (no configurado)", ""]
-    admins = [a for a in admin_ids() if a != ADMIN_ID]
+    owner_id = configured_admin_id()
+    lineas = [f"👑 Dueño: {owner_id}" if owner_id else "👑 Dueño: (no configurado)", ""]
+    admins = [a for a in admin_ids() if a != owner_id]
     if admins:
         lineas.append(f"🛡 Admins ({len(admins)}):")
         for a in admins:
@@ -1956,7 +2016,8 @@ async def cb_adm_registros(event):
         return
     
     users = _stats.get("users", {})
-    admins = [a for a in admin_ids() if a != ADMIN_ID]
+    owner_id = configured_admin_id()
+    admins = [a for a in admin_ids() if a != owner_id]
     
     lineas = [
         f"👥 Usuarios totales: {len(users)}",
@@ -2057,7 +2118,7 @@ async def admin_state_input(event):
             return
         admins = _stats.setdefault("admins", [])
         if action == "add_admin":
-            if new_id == ADMIN_ID:
+            if new_id == configured_admin_id():
                 await event.respond("Ese ya es el dueño.")
                 del admin_states[uid]
                 return
@@ -2069,11 +2130,11 @@ async def admin_state_input(event):
             save_stats()
             await event.respond(f"✅ Admin agregado: {new_id}", buttons=main_kb(event.sender_id))
         else:
-            if new_id == ADMIN_ID:
+            if new_id == configured_admin_id():
                 await event.respond("No puedes quitar al dueño.")
                 del admin_states[uid]
                 return
-            if new_id in EXTRA_ADMIN_IDS:
+            if new_id in configured_extra_admin_ids():
                 await event.respond("Ese admin está configurado en el repositorio. Para quitarlo, modifica EXTRA_ADMIN_IDS.")
                 del admin_states[uid]
                 return
@@ -2254,13 +2315,17 @@ async def texto(event):
 async def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("Falta ffmpeg/ffprobe. Instálalos con: sudo apt install ffmpeg")
+    if not API_ID or not API_HASH or not BOT_TOKEN:
+        raise RuntimeError(
+            "Faltan API_ID, API_HASH o BOT_TOKEN. Configúralos como variables de entorno."
+        )
     
     log.info("Iniciando conexión con Telegram...")
     try:
         await bot.start(bot_token=BOT_TOKEN)
         yo = await bot.get_me()
         log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
-        if not ADMIN_ID:
+        if not configured_admin_id():
             log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
     except Exception as e:
         log.error(f"❌ Error crítico al conectar: {e}")

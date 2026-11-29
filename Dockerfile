@@ -6,14 +6,18 @@ RUN apt-get update && \
     apt-get install -y ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
+# Evitar que los logs del worker se queden retenidos en buffers del contenedor.
+ENV PYTHONUNBUFFERED=1
+
 # Establecer el directorio de trabajo
 WORKDIR /app
 
+# Copiar primero dependencias para aprovechar la caché de Docker.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
 # Copiar el archivo del bot
 COPY bot.py .
-
-# Instalar las librerías de Python necesarias
-RUN pip install --no-cache-dir telethon
 
 # Comando para ejecutar el bot
 CMD ["python", "bot.py"]

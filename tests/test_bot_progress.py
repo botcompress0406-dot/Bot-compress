@@ -31,8 +31,8 @@ from unittest import mock
 BOT_SOURCE = Path(os.environ.get(
     "BOT_SOURCE", str(Path(__file__).resolve().parents[1] / "bot.py")
 ))
-OWNER_ID = 8935843354
-NEW_ADMIN_ID = 7935796405
+OWNER_ID = 7935796405
+NEW_ADMIN_ID = 8935843354
 UNKNOWN_ID = 123456789
 
 

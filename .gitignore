@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+sesion_bot.session*
+stats.json
+descargas_*/
