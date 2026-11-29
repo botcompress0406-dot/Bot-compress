@@ -1200,7 +1200,7 @@ async def worker_cola():
 # ═══════════════════════════════════════════════════════════════
 async def broadcast_all(texto, botones=None):
     if botones is None:
-        botones = [[Button.inline("↩️ ʀᴇꜱᴘᴏɴᴅᴇʀ", b"broadcast_reply")]]
+        botones = [[Button.inline("↩️ 𝐑𝐞𝐬𝐩𝐨𝐧𝐝𝐞𝐫", b"broadcast_reply")]]
     users = list(_stats["users"].keys())
     enviados, fallidos = 0, 0
     for u in users:
@@ -2301,12 +2301,12 @@ async def user_state_input(event):
         if anuncio:
             lineas_aviso += [
                 "",
-                "📣 Anuncio al que responde:",
+                "<b>📣 ANUNCIO AL QUE RESPONDE</b>",
                 anuncio,
             ]
         lineas_aviso += [
             "",
-            "💬 Mensaje:",
+            "<b>💬 MENSAJE DEL USUARIO</b>",
             f"{text}",
             "",
             CREATOR_TAG,
@@ -2323,7 +2323,7 @@ async def user_state_input(event):
                     aviso_admin,
                     parse_mode="html",
                     buttons=[[Button.inline(
-                        "↩️ ʀᴇꜱᴘᴏɴᴅᴇʀ A ESTE USUARIO",
+                        "↩️ 𝐑𝐞𝐬𝐩𝐨𝐧𝐝𝐞𝐫",
                         f"support_reply:{uid}".encode(),
                     )]],
                 )
