@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: bot-compress
+    runtime: docker
+    plan: free
+    healthCheckPath: /health

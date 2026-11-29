@@ -18,8 +18,10 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 from telethon import TelegramClient, Button, events
+from telethon.errors import FloodWaitError
 from telethon.tl.types import DocumentAttributeVideo
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -2457,27 +2459,92 @@ async def texto(event):
 
 
 # ═══════════════════════════════════════════════════════════════
+#  SERVIDOR HTTP PARA HOSTING
+# ═══════════════════════════════════════════════════════════════
+async def _health_client(reader, writer):
+    """Responde a los health checks de Render, Railway, Fly.io y similares."""
+    try:
+        await asyncio.wait_for(reader.read(2048), timeout=5)
+        body = b"ok\n"
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"Content-Length: 3\r\n"
+            b"Connection: close\r\n\r\n" + body
+        )
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def iniciar_servidor_health():
+    port = int(os.environ.get("PORT", "8080"))
+    server = await asyncio.start_server(_health_client, "0.0.0.0", port)
+    log.info("✅ Health server activo en el puerto %s", port)
+    return server
+
+
+async def mantener_instancia_activa():
+    """Hace tráfico entrante periódico en Render si el host expone una URL."""
+    url = (os.environ.get("HEALTHCHECK_URL") or
+           os.environ.get("RENDER_EXTERNAL_URL"))
+    if not url:
+        return
+    url = url.rstrip("/") + "/health"
+    while True:
+        await asyncio.sleep(5 * 60)
+        try:
+            await asyncio.to_thread(
+                urllib.request.urlopen, url, timeout=15
+            )
+            log.debug("Health ping enviado a %s", url)
+        except Exception as exc:
+            log.warning("Health ping falló: %s", exc)
+
+
+# ═══════════════════════════════════════════════════════════════
 #  MAIN
 # ═══════════════════════════════════════════════════════════════
 async def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("Falta ffmpeg/ffprobe. Instálalos con: sudo apt install ffmpeg")
 
+    health_server = await iniciar_servidor_health()
+    keepalive_task = asyncio.create_task(mantener_instancia_activa())
     log.info("Iniciando conexión con Telegram...")
     try:
-        await bot.start(bot_token=BOT_TOKEN)
-        yo = await bot.get_me()
-        log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
-        if not ADMIN_ID:
-            log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
-    except Exception as e:
-        log.error(f"❌ Error crítico al conectar: {e}")
-        return
+        while True:
+            try:
+                await bot.start(bot_token=BOT_TOKEN)
+                yo = await bot.get_me()
+                log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
+                if not ADMIN_ID:
+                    log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
+                break
+            except FloodWaitError as exc:
+                wait = max(1, int(getattr(exc, "seconds", 60)))
+                log.error("Telegram impuso FloodWait: esperando %s segundos sin cerrar el bot.", wait)
+                await bot.disconnect()
+                await asyncio.sleep(wait)
+            except Exception as exc:
+                log.error("Error de conexión con Telegram: %s. Reintentando en 30 segundos.", exc)
+                await bot.disconnect()
+                await asyncio.sleep(30)
 
-    asyncio.create_task(worker_cola())
-    log.info("✅ Worker de la cola iniciado.")
-    log.info("Esperando mensajes...")
-    await bot.run_until_disconnected()
+        asyncio.create_task(worker_cola())
+        log.info("✅ Worker de la cola iniciado.")
+        log.info("Esperando mensajes...")
+        await bot.run_until_disconnected()
+    finally:
+        keepalive_task.cancel()
+        health_server.close()
+        await health_server.wait_closed()
 
 
 if __name__ == "__main__":
