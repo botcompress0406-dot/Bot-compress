@@ -1355,10 +1355,18 @@ async def cb_broadcast_reply(event):
     if esta_bloqueado(event.sender_id):
         await event.answer("🚫 Tu acceso a este bot está baneado", alert=True)
         return
-    anuncio = getattr(getattr(event, "message", None), "message", "") or ""
+    mensaje_anuncio = getattr(event, "message", None)
+    anuncio = (
+        getattr(mensaje_anuncio, "raw_text", None)
+        or getattr(mensaje_anuncio, "message", None)
+        or getattr(mensaje_anuncio, "text", None)
+        or ""
+    )
+    if not isinstance(anuncio, str):
+        anuncio = str(anuncio)
     user_states[event.sender_id] = {
         "action": "support",
-        "announcement": anuncio[:1200],
+        "announcement": anuncio[:2500],
     }
     await event.answer("Escribe tu mensaje para el soporte")
     await event.respond(
