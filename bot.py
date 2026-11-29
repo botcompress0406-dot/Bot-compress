@@ -1199,6 +1199,8 @@ async def worker_cola():
 #  BROADCAST HELPER
 # ═══════════════════════════════════════════════════════════════
 async def broadcast_all(texto, botones=None):
+    if botones is None:
+        botones = [[Button.inline("↩️ ʀᴇꜱᴘᴏɴᴅᴇʀ", b"broadcast_reply")]]
     users = list(_stats["users"].keys())
     enviados, fallidos = 0, 0
     for u in users:
@@ -1251,6 +1253,27 @@ async def usuario_bloqueado(event):
 async def callback_usuario_bloqueado(event):
     await event.answer("🚫 Tu acceso a este bot está baneado", alert=True)
     raise events.StopPropagation
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^broadcast_reply$"))
+async def cb_broadcast_reply(event):
+    """Permite responder directamente a un anuncio recibido por un usuario."""
+    if esta_bloqueado(event.sender_id):
+        await event.answer("🚫 Tu acceso a este bot está baneado", alert=True)
+        return
+    user_states[event.sender_id] = {"action": "support"}
+    await event.answer("Escribe tu mensaje para el soporte")
+    await event.respond(
+        card("📩 ꜱᴏᴘᴏʀᴛᴇ", [
+            "Escribe tu mensaje y llegará a los administradores.",
+            "",
+            "Envía /cancelar para abortar.",
+            "",
+            CREATOR_TAG,
+        ]),
+        parse_mode="html",
+        buttons=main_kb(event.sender_id),
+    )
 
 # ═══════════════════════════════════════════════════════════════
 #  /start
