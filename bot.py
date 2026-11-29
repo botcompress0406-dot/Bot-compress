@@ -218,6 +218,33 @@ def titulo_ui(value: str) -> str:
     """Convierte solo los encabezados al estilo grueso de la botonera."""
     return str(value).translate(_BOLD_UI_MAP)
 
+
+_SMALL_CAPS_TO_PLAIN = sorted(
+    ((value, key) for key, value in _SMALL_CAPS_MAP.items()),
+    key=lambda pair: len(pair[0]), reverse=True,
+)
+
+
+def boton_ui(value: str) -> str:
+    """Normaliza small-caps antiguas y aplica la tipografía gruesa del bot."""
+    plain = str(value)
+    for small_caps, normal in _SMALL_CAPS_TO_PLAIN:
+        plain = plain.replace(small_caps, normal)
+    return titulo_ui(plain)
+
+
+def inline_button(label, data):
+    return Button.inline(boton_ui(label), data)
+
+
+def texto_ui(value: str) -> str:
+    """Aplica el estilo grueso al texto visible sin modificar tokens protegidos."""
+    chunks = PRESERVED_UI_TOKEN.split(str(value))
+    return "".join(
+        chunk if index % 2 else boton_ui(chunk)
+        for index, chunk in enumerate(chunks)
+    )
+
 PRESERVED_UI_TOKEN = re.compile(
     r"(https?://[^\s<>]+|@[a-zA-Z0-9_]+|\x00[^\x00]+\x00"
     r"|<code>.*?</code>|<pre>.*?</pre>|<[^>]+>"
@@ -240,7 +267,7 @@ PROTECTED_PATTERN = re.compile(r"(<[^>]+>|\{mono:[^}]+})")
 
 
 def card(title: str, lines) -> str:
-    header_title = titulo_ui(title) if "<" not in title else title
+    header_title = boton_ui(title) if "<" not in title else title
     flat_lines = []
     for item in lines:
         if item is None:
@@ -282,7 +309,7 @@ def card(title: str, lines) -> str:
                 clean_line = clean_line[2:].strip()
             elif clean_line.startswith("┖"):
                 clean_line = clean_line[1:].strip()
-            raw_items.append(sc(clean_line))
+            raw_items.append(texto_ui(clean_line))
     while raw_items and raw_items[-1] == "┃":
         raw_items.pop()
     last_content_idx = -1
@@ -565,7 +592,7 @@ class ColaGlobal:
                 try:
                     await ev.edit(
                         texto,
-                        buttons=[[Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
+                        buttons=[[inline_button("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
                         parse_mode="html",
                     )
                     ultimo_texto = texto
@@ -611,7 +638,7 @@ class ColaGlobal:
                     "",
                     CREATOR_TAG,
                 ]),
-                buttons=[[Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"cancel:queue")]],
+                buttons=[[inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"cancel:queue")]],
                 parse_mode="html",
             )
         except Exception:
@@ -622,7 +649,7 @@ class ColaGlobal:
         try:
             await event.edit(
                 self._texto_cola(items_snap, proc),
-                buttons=[[Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
+                buttons=[[inline_button("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
                 parse_mode="html",
             )
         except Exception:
@@ -685,10 +712,10 @@ current_job: Job = None
 
 def _botones_progreso(paused: bool):
     if paused:
-        return [[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ (ɪʀ ᴀʟ ᴠᴀʟʟᴀ)", b"job_resume"),
-                 Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
-    return [[Button.inline("⏸ ᴘᴀᴜꜱᴀʀ (ᴘɪᴇʀᴅᴇ ᴘᴜᴇꜱᴛᴏ)", b"job_pause"),
-             Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+        return [[inline_button("▶️ ʀᴇᴀɴᴜᴅᴀʀ (ɪʀ ᴀʟ ᴠᴀʟʟᴀ)", b"job_resume"),
+                 inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
+    return [[inline_button("⏸ ᴘᴀᴜꜱᴀʀ (ᴘɪᴇʀᴅᴇ ᴘᴜᴇꜱᴛᴏ)", b"job_pause"),
+             inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
 
 
 async def _render_progress(job: Job):
@@ -756,16 +783,51 @@ async def descargar_con_pausa(job: Job, message, path):
     workers_count = 12 if total >= 256 * 1024 * 1024 else 8
     ranges = [(start, min(total, start + range_size))
               for start in range(0, total, range_size)]
+    state_path = path + ".parts.json"
+    completed = set()
+    try:
+        saved = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        if (saved.get("total") == total and saved.get("range_size") == range_size):
+            valid_starts = {start for start, _ in ranges}
+            completed = {int(start) for start in saved.get("completed", [])
+                         if int(start) in valid_starts}
+    except (OSError, ValueError, TypeError, KeyError):
+        completed = set()
+    resume_existing = bool(completed)
+    try:
+        resume_existing = resume_existing and os.path.getsize(path) == total
+    except OSError:
+        resume_existing = False
+    if not resume_existing:
+        completed.clear()
+
     queue = asyncio.Queue()
     for item in ranges:
+        if item[0] in completed:
+            continue
         queue.put_nowait(item)
 
-    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
-    os.ftruncate(fd, total)
-    done = 0
+    flags = os.O_CREAT | os.O_RDWR
+    if not resume_existing:
+        flags |= os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    if not resume_existing:
+        os.ftruncate(fd, total)
+    done = sum(end - start for start, end in ranges if start in completed)
     inicio = time.monotonic()
     ultimo = [0.0]
     progress_lock = asyncio.Lock()
+    state_lock = asyncio.Lock()
+
+    if done:
+        job.stats = {
+            "pct": done / total * 100,
+            "done": done,
+            "total": total,
+            "speed": 0,
+            "eta": 0,
+        }
+        await _render_progress(job)
 
     async def report(bytes_done):
         nonlocal done
@@ -825,6 +887,13 @@ async def descargar_con_pausa(job: Job, message, path):
                         await report(size)
                 if offset != end:
                     raise RuntimeError(f"Rango incompleto: {offset - start}/{end - start} bytes")
+                async with state_lock:
+                    completed.add(start)
+                    Path(state_path).write_text(json.dumps({
+                        "total": total,
+                        "range_size": range_size,
+                        "completed": sorted(completed),
+                    }), encoding="utf-8")
             finally:
                 queue.task_done()
 
@@ -841,6 +910,10 @@ async def descargar_con_pausa(job: Job, message, path):
         os.close(fd)
 
     if total > 0 and not job.cancelled and not job.skipped:
+        try:
+            os.remove(state_path)
+        except FileNotFoundError:
+            pass
         elapsed = max(0.001, time.monotonic() - inicio)
         job.stats = {"pct": 100, "done": total, "total": total,
                      "speed": total / elapsed / 1024 / 1024, "eta": 0}
@@ -935,7 +1008,7 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
 
         reader = asyncio.create_task(lector())
         error_reader = asyncio.create_task(leer_errores())
-        
+
         try:
             await asyncio.wait_for(proc.wait(), timeout=7200)
         except asyncio.TimeoutError:
@@ -1010,7 +1083,7 @@ async def ejecutar_item(job: Job):
         "",
         CREATOR_TAG,
     ])
-    
+
     try:
         await item["event"].edit(initial_text, parse_mode="html",
                                  buttons=_botones_progreso(False))
@@ -1021,15 +1094,19 @@ async def ejecutar_item(job: Job):
             buttons=_botones_progreso(False),
         )
 
-    carpeta = os.path.abspath(f"descargas_{user_id}_{int(time.time())}")
+    carpeta = dato.get("carpeta") or os.path.abspath(
+        f"descargas_{user_id}_{int(time.time())}"
+    )
     os.makedirs(carpeta, exist_ok=True)
     nombre_limpio = re.sub(r"[^\w\-_\. ]", "_", nombre)
-    entrada = os.path.join(carpeta, f"original_{nombre_limpio}")
+    entrada = dato.get("entrada") or os.path.join(carpeta, f"original_{nombre_limpio}")
     dato["carpeta"] = carpeta
     dato["entrada"] = entrada
 
     try:
-        if os.path.exists(entrada) and os.path.getsize(entrada) == size:
+        estado_partes = entrada + ".parts.json"
+        if (os.path.exists(entrada) and os.path.getsize(entrada) == size
+                and not os.path.exists(estado_partes)):
             job.stats = {"pct": 100, "done": size, "total": size,
                          "speed": 0, "eta": 0}
             await _render_progress(job)
@@ -1217,7 +1294,7 @@ async def worker_cola():
 # ═══════════════════════════════════════════════════════════════
 async def broadcast_all(texto, botones=None):
     if botones is None:
-        botones = [[Button.inline("↩️ 𝐑𝐞𝐬𝐩𝐨𝐧𝐝𝐞𝐫", b"broadcast_reply")]]
+        botones = [[inline_button("↩️ 𝐑𝐞𝐬𝐩𝐨𝐧𝐝𝐞𝐫", b"broadcast_reply")]]
     users = list(_stats["users"].keys())
     enviados, fallidos = 0, 0
     for u in users:
@@ -1457,10 +1534,10 @@ async def kb_hist(event):
         fecha = time.strftime("%d/%m %H:%M", time.localtime(h["ts"]))
         nm = (h.get("filename") or "video")[:28]
         label = f"🎬 {nm} · {fmt_size(h['comprimido'])} · {h['calidad']}ᴘ"
-        
+
         if h.get("msg_id"):
-            botones.append([Button.inline(label, f"hist_item:{h['msg_id']}:{h.get('chat_id', 0)}".encode())])
-    botones.append([Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")])
+            botones.append([inline_button(label, f"hist_item:{h['msg_id']}:{h.get('chat_id', 0)}".encode())])
+    botones.append([inline_button("✖ ᴄᴇʀʀᴀʀ", b"cerrar")])
 
     await event.respond(card(titulo, lineas), parse_mode="html", buttons=botones)
 
@@ -1471,7 +1548,7 @@ async def kb_cola(event):
     items_snap, proc = await cola.snapshot()
     msg = await event.respond(
         cola._texto_cola(items_snap, proc),
-        buttons=[[Button.inline("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
+        buttons=[[inline_button("✖ ᴄᴇʀʀᴀʀ", b"cerrar")]],
         parse_mode="html",
     )
     cola.add_observer(event.chat_id, msg.id, msg)
@@ -1489,17 +1566,17 @@ async def cb_job_pause(event):
     if job.paused:
         await event.answer("Ya está pausado")
         return
-    
+
     job.paused = True
     job.skipped = True
     job.pause_evt.set()
-    
+
     if job.ffmpeg_proc:
         try: job.ffmpeg_proc.kill()
         except Exception: pass
-        
+
     cola.paused_items[event.sender_id] = job
-    
+
     await event.answer("⏸ Pausado. Has perdido tu turno.")
     try:
         await event.edit(
@@ -1508,8 +1585,8 @@ async def cb_job_pause(event):
                 "Al reanudar, irás al final de la cola.",
                 "",
                 CREATOR_TAG
-            ]), 
-            buttons=[[Button.inline("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"), Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]], 
+            ]),
+            buttons=[[inline_button("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"), inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]],
             parse_mode="html"
         )
     except Exception: pass
@@ -1519,17 +1596,17 @@ async def cb_job_pause(event):
 async def cb_job_resume(event):
     uid = event.sender_id
     job = cola.paused_items.pop(uid, None)
-    
+
     if not job:
         await event.answer("No tienes trabajos pausados.", alert=True)
         return
-    
+
     job.paused = False
     job.skipped = False
     job.item["event"] = event
     job.item["added_at"] = time.time()
     await cola.agregar(job.item)
-    
+
     await event.answer("▶️ Reanudado. Añadido al final de la cola.")
     try:
         await event.edit(
@@ -1538,7 +1615,7 @@ async def cb_job_resume(event):
                 "Se ha movido al final de la cola.",
                 "",
                 CREATOR_TAG
-            ]), 
+            ]),
             parse_mode="html"
         )
     except Exception: pass
@@ -1547,7 +1624,7 @@ async def cb_job_resume(event):
 @bot.on(events.CallbackQuery(pattern=rb"^job_cancel$"))
 async def cb_job_cancel(event):
     uid = event.sender_id
-    
+
     if uid in cola.paused_items:
         p_job = cola.paused_items.pop(uid)
         if p_job.item.get("dato") and p_job.item["dato"].get("carpeta"):
@@ -1562,7 +1639,7 @@ async def cb_job_cancel(event):
     if not job or job.user_id != uid:
         await event.answer("No es tu trabajo", alert=True)
         return
-    
+
     job.cancelled = True
     job.pause_evt.set()
     if job.ffmpeg_proc:
@@ -1710,13 +1787,13 @@ async def recibir(event):
 
     botones, fila = [], []
     for q in disponibles:
-        fila.append(Button.inline(labels[q], str(q).encode()))
+        fila.append(inline_button(labels[q], str(q).encode()))
         if len(fila) == 2:
             botones.append(fila)
             fila = []
     if fila:
         botones.append(fila)
-    botones.append([Button.inline("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"cancel")])
+    botones.append([inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"cancel")])
 
     aviso = await event.respond(card("🎬 ᴠɪᴅᴇᴏ ᴅᴇᴛᴇᴄᴛᴀᴅᴏ", lineas),
                                 buttons=botones, parse_mode="html")
@@ -1761,8 +1838,8 @@ async def elegir(event):
             f"✅ ¿Aceptar la compresión a {calidad}ᴘ?",
             CREATOR_TAG,
         ]),
-        buttons=[[Button.inline("✅ ᴀᴄᴇᴘᴛᴀʀ", f"ok:{calidad}".encode()),
-                  Button.inline("❌ ʀᴇᴄʜᴀᴢᴀʀ", b"no")]],
+        buttons=[[inline_button("✅ ᴀᴄᴇᴘᴛᴀʀ", f"ok:{calidad}".encode()),
+                  inline_button("❌ ʀᴇᴄʜᴀᴢᴀʀ", b"no")]],
         parse_mode="html",
     )
 
@@ -1835,19 +1912,19 @@ async def cmd_admin(event):
         ]),
         parse_mode="html",
         buttons=[
-            [Button.inline(
+            [inline_button(
                 "🔴 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ" if mant else "🟢 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ",
                 b"adm_mant_toggle"
             )],
-            [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
-             Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
-            [Button.inline("🛑 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
-             Button.inline("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
-            [Button.inline("🗒️ ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
-            [Button.inline("📋 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍ", b"adm_list"),
-             Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
-            [Button.inline("📝 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
-             Button.inline("📢 ᴀɴᴜɴᴄɪᴀʀ", b"adm_broadcast")],
+            [inline_button("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
+             inline_button("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
+            [inline_button("🛑 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
+             inline_button("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
+            [inline_button("🗒️ ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
+            [inline_button("📋 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍ", b"adm_list"),
+             inline_button("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
+            [inline_button("📝 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
+             inline_button("📢 ᴀɴᴜɴᴄɪᴀʀ", b"adm_broadcast")],
         ],
     )
 
@@ -1894,19 +1971,19 @@ async def cb_adm_mant(event):
         ]),
         parse_mode="html",
         buttons=[
-            [Button.inline(
+            [inline_button(
                 "🔴 ᴅᴇꜱᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ" if activo else "🟢 ᴀᴄᴛɪᴠᴀʀ ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ",
                 b"adm_mant_toggle"
             )],
-            [Button.inline("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
-             Button.inline("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
-            [Button.inline("🛑 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
-             Button.inline("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
-            [Button.inline("🗒️ ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
-            [Button.inline("📋 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍ", b"adm_list"),
-             Button.inline("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
-            [Button.inline("📝 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
-             Button.inline("📢 ᴀɴᴜɴᴄɪᴀʀ", b"adm_broadcast")],
+            [inline_button("➕ ᴀɢʀᴇɢᴀʀ ᴀᴅᴍɪɴ", b"adm_add"),
+             inline_button("➖ ǫᴜɪᴛᴀʀ ᴀᴅᴍɪɴ", b"adm_del")],
+            [inline_button("🛑 ʙʟᴏǫᴜᴇᴀʀ", b"adm_ban"),
+             inline_button("✅ ᴅᴇꜱʙʟᴏǫᴜᴇᴀʀ", b"adm_unban")],
+            [inline_button("🗒️ ʙʟᴏǫᴜᴇᴀᴅᴏꜱ", b"adm_banned")],
+            [inline_button("📋 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍ", b"adm_list"),
+             inline_button("📊 ꜱᴛᴀᴛꜱ", b"adm_stats")],
+            [inline_button("📝 ʀᴇɢɪꜱᴛʀᴏꜱ", b"adm_registros"),
+             inline_button("📢 ᴀɴᴜɴᴄɪᴀʀ", b"adm_broadcast")],
         ],
     )
 
@@ -2064,31 +2141,31 @@ async def cb_adm_registros(event):
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
-    
+
     users = _stats.get("users", {})
     admins = [a for a in admin_ids() if a != ADMIN_ID]
-    
+
     lineas = [
         f"👥 Usuarios totales: {len(users)}",
         f"🛡 Admins extra: {len(admins)}",
         ""
     ]
-    
+
     if admins:
         lineas.append("🛡 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍɪɴꜱ:")
         for a in admins:
             lineas.append(f"• {a}")
         lineas.append("")
-        
+
     activos = sorted(users.items(), key=lambda x: x[1].get("count", 0), reverse=True)
     if activos:
         lineas.append("📊 ᴜꜱᴜᴀʀɪᴏꜱ ᴍÁꜱ ᴀᴄᴛɪᴠᴏꜱ:")
         for uid, u in activos[:10]:
             nm = u.get("name") or u.get("username") or "Anon"
             lineas.append(f"• {nm} ({uid}) · {u.get('count', 0)}×")
-            
+
     lineas += ["", CREATOR_TAG]
-    
+
     await event.answer()
     await event.edit(card("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", lineas), parse_mode="html")
 
@@ -2329,7 +2406,7 @@ async def user_state_input(event):
             CREATOR_TAG,
         ]
         aviso_admin = card(titulo, lineas_aviso)
-        
+
         admins_list = admin_ids()
         enviado = False
         for adm in admins_list:
@@ -2339,7 +2416,7 @@ async def user_state_input(event):
                     adm,
                     aviso_admin,
                     parse_mode="html",
-                    buttons=[[Button.inline(
+                    buttons=[[inline_button(
                         "↩️ 𝐑𝐞𝐬𝐩𝐨𝐧𝐝𝐞𝐫",
                         f"support_reply:{uid}".encode(),
                     )]],
@@ -2347,7 +2424,7 @@ async def user_state_input(event):
                 enviado = True
             except Exception:
                 pass
-        
+
         if enviado:
             await event.respond("✅ Tu mensaje ha sido enviado al soporte.", buttons=main_kb(event.sender_id))
         else:
@@ -2377,7 +2454,7 @@ async def texto(event):
 async def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("Falta ffmpeg/ffprobe. Instálalos con: sudo apt install ffmpeg")
-    
+
     log.info("Iniciando conexión con Telegram...")
     try:
         await bot.start(bot_token=BOT_TOKEN)
