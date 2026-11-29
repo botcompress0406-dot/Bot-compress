@@ -1335,6 +1335,7 @@ def main_kb(user_id=None):
 
 user_states = {}
 _ultimos_start = {}
+_starts_procesados = {}
 
 
 @bot.on(events.NewMessage(incoming=True,
@@ -1389,10 +1390,20 @@ async def cb_broadcast_reply(event):
 @bot.on(events.NewMessage(incoming=True, pattern=r"^/start(?:\s|$)"))
 async def cmd_start(event):
     ahora = time.monotonic()
-    anterior = _ultimos_start.get(event.sender_id, 0)
-    if ahora - anterior < 3:
+    sender_id = event.sender_id
+    mensaje_id = getattr(getattr(event, "message", None), "id", None)
+    clave = (sender_id, mensaje_id)
+    anterior = _ultimos_start.get(sender_id, 0)
+    if (ahora - anterior < 3 or
+            (mensaje_id is not None and clave in _starts_procesados)):
         return
-    _ultimos_start[event.sender_id] = ahora
+    _ultimos_start[sender_id] = ahora
+    if mensaje_id is not None:
+        _starts_procesados[clave] = ahora
+        limite = ahora - 60
+        for vieja_clave, marca in list(_starts_procesados.items()):
+            if marca < limite:
+                del _starts_procesados[vieja_clave]
 
     sender = await event.get_sender()
     nombre = (getattr(sender, "first_name", None) or "").strip()
