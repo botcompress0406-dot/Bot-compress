@@ -733,10 +733,11 @@ async def descargar_con_pausa(job: Job, message, path):
         raise RuntimeError("Telegram no informó el tamaño del vídeo")
 
     request_size = 512 * 1024
-    # Ocho rangos simultáneos saturan mejor el enlace sin guardar el vídeo en
-    # RAM. Cada petición individual sigue respetando el máximo de Telegram.
-    range_size = 8 * 1024 * 1024
-    workers_count = 8
+    # Modo agresivo: más rangos simultáneos ayudan a vencer la latencia de
+    # Telegram. Cada petición sigue usando el máximo permitido de 512 KiB y
+    # los datos se escriben directamente en disco, sin cargar el vídeo en RAM.
+    range_size = 4 * 1024 * 1024
+    workers_count = 12 if total >= 256 * 1024 * 1024 else 8
     ranges = [(start, min(total, start + range_size))
               for start in range(0, total, range_size)]
     queue = asyncio.Queue()
