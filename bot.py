@@ -202,6 +202,22 @@ for _k, _v in _SMALL_CAPS_MAP.items():
     _SMALL_CAPS_FULL[_k.upper()] = _v
 SMALL_CAPS = str.maketrans(_SMALL_CAPS_FULL)
 
+_BOLD_UI_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭"
+    "𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇",
+)
+_BOLD_UI_MAP.update(str.maketrans({
+    "á": "𝗮́", "é": "𝗲́", "í": "𝗶́", "ó": "𝗼́", "ú": "𝘂́",
+    "Á": "𝗔́", "É": "𝗘́", "Í": "𝗜́", "Ó": "𝗢́", "Ú": "𝗨́",
+    "ñ": "𝗻̃", "Ñ": "𝗡̃", "ü": "𝘂̈", "Ü": "𝗨̈",
+}))
+
+
+def titulo_ui(value: str) -> str:
+    """Convierte solo los encabezados al estilo grueso de la botonera."""
+    return str(value).translate(_BOLD_UI_MAP)
+
 PRESERVED_UI_TOKEN = re.compile(
     r"(https?://[^\s<>]+|@[a-zA-Z0-9_]+|\x00[^\x00]+\x00"
     r"|<code>.*?</code>|<pre>.*?</pre>|<[^>]+>"
@@ -224,7 +240,7 @@ PROTECTED_PATTERN = re.compile(r"(<[^>]+>|\{mono:[^}]+})")
 
 
 def card(title: str, lines) -> str:
-    header_title = sc(title) if "<" not in title else title
+    header_title = titulo_ui(title) if "<" not in title else title
     flat_lines = []
     for item in lines:
         if item is None:
