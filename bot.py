@@ -733,8 +733,10 @@ async def descargar_con_pausa(job: Job, message, path):
         raise RuntimeError("Telegram no informó el tamaño del vídeo")
 
     request_size = 512 * 1024
-    range_size = 16 * 1024 * 1024
-    workers_count = 4
+    # Ocho rangos simultáneos saturan mejor el enlace sin guardar el vídeo en
+    # RAM. Cada petición individual sigue respetando el máximo de Telegram.
+    range_size = 8 * 1024 * 1024
+    workers_count = 8
     ranges = [(start, min(total, start + range_size))
               for start in range(0, total, range_size)]
     queue = asyncio.Queue()
@@ -1127,6 +1129,7 @@ async def ejecutar_item(job: Job):
     try:
         sent = await bot.send_file(chat_id, salida, caption=caption,
                                   parse_mode="html", supports_streaming=True,
+                                  part_size_kb=512,
                                   attributes=video_attributes, thumb=thumb,
                                   progress_callback=upload_progress)
         try:
@@ -2084,7 +2087,9 @@ async def cb_support_reply(event):
         "target_id": target_id,
     }
     await event.answer()
-    await event.edit(
+    # No reemplazar el aviso original: así el admin conserva el contexto y
+    # puede volver a pulsar el botón si necesita enviar otra respuesta.
+    await event.respond(
         card("↩️ ʀᴇꜱᴘᴜᴇꜱᴛᴀ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
             f"🆔 Usuario: {{mono:{target_id}}}",
             "",
@@ -2280,7 +2285,7 @@ async def user_state_input(event):
                     aviso_admin,
                     parse_mode="html",
                     buttons=[[Button.inline(
-                        "↩️ ʀᴇꜱᴘᴏɴᴅᴇʀ",
+                        "↩️ ʀᴇꜱᴘᴏɴᴅᴇʀ A ESTE USUARIO",
                         f"support_reply:{uid}".encode(),
                     )]],
                 )
