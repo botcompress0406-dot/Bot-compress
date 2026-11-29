@@ -25,35 +25,12 @@ from telethon.tl.types import DocumentAttributeVideo
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("bot")
 
-def _env_int(name, default, minimum=None, maximum=None):
-    try:
-        value = int(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
-        value = default
-    if minimum is not None:
-        value = max(minimum, value)
-    if maximum is not None:
-        value = min(maximum, value)
-    return value
+API_ID = 37017516
+API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
+BOT_TOKEN = "9226898275:AAG_BO4w8rO6mw16xKmYJn32tSmhuKdgS6w"
 
-
-API_ID = _env_int("API_ID", 0, minimum=0)
-API_HASH = os.getenv("API_HASH", "")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-
-ADMIN_ID = 7935796405  # ← valor histórico; se puede sobreescribir por entorno
-EXTRA_ADMIN_IDS = (8935843354,)  # ← valores históricos; se pueden sobreescribir
-
-
-def configured_admin_id():
-    return _env_int("ADMIN_ID", ADMIN_ID, minimum=0)
-
-
-def configured_extra_admin_ids():
-    raw = os.getenv("EXTRA_ADMIN_IDS")
-    if raw is None:
-        return EXTRA_ADMIN_IDS
-    return tuple(int(value.strip()) for value in raw.split(",") if value.strip().isdigit())
+ADMIN_ID = 7935796405  # ← dueño: Niurca
+EXTRA_ADMIN_IDS = (8935843354,)
 
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
 videos = {}
@@ -72,30 +49,8 @@ CREATOR_TAG = "ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
 # explícitamente evita que cambios de versión de Telethon reduzcan el tamaño
 # de cada petición y degraden drásticamente la velocidad en vídeos grandes.
 DOWNLOAD_REQUEST_SIZE = 512 * 1024
-# Aceptar una salida que ya sea claramente menor evita una segunda o tercera
-# codificación completa solo por perseguir una reducción marginal.
 ACCEPTABLE_OUTPUT_RATIO = 0.98
 SCALE_FLAGS = "fast_bilinear"
-
-
-def download_request_size():
-    return _env_int(
-        "DOWNLOAD_REQUEST_SIZE", DOWNLOAD_REQUEST_SIZE,
-        minimum=64 * 1024, maximum=512 * 1024,
-    )
-
-
-def acceptable_output_ratio():
-    try:
-        value = float(os.getenv("ACCEPTABLE_OUTPUT_RATIO", str(ACCEPTABLE_OUTPUT_RATIO)))
-    except (TypeError, ValueError):
-        value = ACCEPTABLE_OUTPUT_RATIO
-    return min(0.999, max(0.50, value))
-
-
-def scale_flags():
-    value = os.getenv("SCALE_FLAGS", SCALE_FLAGS).strip()
-    return value if re.fullmatch(r"[A-Za-z0-9_]+", value) else SCALE_FLAGS
 
 class JobSkipped(Exception):
     pass
@@ -134,11 +89,10 @@ def save_stats():
 
 
 def admin_ids():
-    ids = {int(a) for a in configured_extra_admin_ids() if a}
+    ids = {int(a) for a in EXTRA_ADMIN_IDS if a}
     ids.update(int(a) for a in _stats.get("admins", []) if a)
-    owner_id = configured_admin_id()
-    if owner_id:
-        ids.add(int(owner_id))
+    if ADMIN_ID:
+        ids.add(int(ADMIN_ID))
     return sorted(ids)
 
 
@@ -775,50 +729,100 @@ async def _render_progress(job: Job):
 # ═══════════════════════════════════════════════════════════════
 async def descargar_con_pausa(job: Job, message, path):
     total = message.file.size or 0
+    if not total:
+        raise RuntimeError("Telegram no informó el tamaño del vídeo")
+
+    request_size = 512 * 1024
+    range_size = 16 * 1024 * 1024
+    workers_count = 4
+    ranges = [(start, min(total, start + range_size))
+              for start in range(0, total, range_size)]
+    queue = asyncio.Queue()
+    for item in ranges:
+        queue.put_nowait(item)
+
+    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+    os.ftruncate(fd, total)
     done = 0
-    inicio = time.time()
+    inicio = time.monotonic()
     ultimo = [0.0]
-    
-    # Usar el máximo permitido por Telegram reduce el número de round-trips
-    # para archivos de varios GB sin cargar el vídeo completo en memoria.
-    iterator = bot.iter_download(
-        message.media,
-        request_size=download_request_size(),
-        chunk_size=download_request_size(),
-    )
+    progress_lock = asyncio.Lock()
 
-    with open(path, "wb", buffering=1024 * 1024) as f:
+    async def report(bytes_done):
+        nonlocal done
+        async with progress_lock:
+            done += bytes_done
+            now = time.monotonic()
+            if now - ultimo[0] < 1.0 and done < total:
+                return
+            ultimo[0] = now
+            elapsed = max(0.001, now - inicio)
+            speed_bytes = done / elapsed
+            remaining = max(0, total - done)
+            job.stats = {
+                "pct": done / total * 100,
+                "done": done,
+                "total": total,
+                "speed": speed_bytes / 1024 / 1024,
+                "eta": int(remaining / speed_bytes) if speed_bytes else 0,
+            }
+            if not job.paused:
+                await _render_progress(job)
+
+    async def descargar_rango():
         while True:
-            if job.skipped:
-                raise JobSkipped()
-            await job.pause_evt.wait()
-            if job.cancelled:
-                raise asyncio.CancelledError()
-                
             try:
-                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=120)
-            except StopAsyncIteration:
-                break
-            except asyncio.TimeoutError:
-                raise RuntimeError("Descarga colgada (timeout de red)")
+                start, end = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                await job.pause_evt.wait()
+                if job.cancelled or job.skipped:
+                    raise JobSkipped() if job.skipped else asyncio.CancelledError()
+                iterator = bot.iter_download(
+                    message.media,
+                    offset=start,
+                    limit=(end - start + request_size - 1) // request_size,
+                    chunk_size=request_size,
+                    request_size=request_size,
+                    file_size=total,
+                )
+                offset = start
+                while offset < end:
+                    await job.pause_evt.wait()
+                    if job.cancelled or job.skipped:
+                        raise JobSkipped() if job.skipped else asyncio.CancelledError()
+                    try:
+                        chunk = await asyncio.wait_for(iterator.__anext__(), timeout=120)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        raise RuntimeError("Descarga colgada (timeout de red)")
+                    chunk = memoryview(chunk)
+                    size = min(len(chunk), end - offset)
+                    if size:
+                        os.pwrite(fd, chunk[:size], offset)
+                        offset += size
+                        await report(size)
+                if offset != end:
+                    raise RuntimeError(f"Rango incompleto: {offset - start}/{end - start} bytes")
+            finally:
+                queue.task_done()
 
-            f.write(chunk)
-            done += len(chunk)
-            now = time.time()
-            if now - ultimo[0] >= 1.0 or done == total:
-                ultimo[0] = now
-                pct = done / total * 100 if total else 0
-                elapsed = max(0.001, now - inicio)
-                speed = done / elapsed / 1024 / 1024
-                remaining = max(0, total - done)
-                eta = int(remaining / (done / elapsed)) if done > 0 else 0
-                job.stats = {"pct": pct, "done": done, "total": total,
-                             "speed": speed, "eta": eta}
-                if not job.paused:
-                    await _render_progress(job)
+    tasks = [asyncio.create_task(descargar_rango()) for _ in range(min(workers_count, len(ranges)))]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        os.close(fd)
 
     if total > 0 and not job.cancelled and not job.skipped:
-        elapsed = max(0.001, time.time() - inicio)
+        elapsed = max(0.001, time.monotonic() - inicio)
         job.stats = {"pct": 100, "done": total, "total": total,
                      "speed": total / elapsed / 1024 / 1024, "eta": 0}
         await _render_progress(job)
@@ -843,7 +847,7 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-nostats",
                "-stats_period", "1", "-progress", "pipe:1", "-i", entrada]
         if dims_out:
-            cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}:flags={scale_flags()}"]
+            cmd += ["-vf", f"scale={dims_out[0]}:{dims_out[1]}:flags={SCALE_FLAGS}"]
         cmd += [
             "-map", "0:v:0", "-map", "0:a:0?",
             "-sn", "-dn",
@@ -954,7 +958,7 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
                 raise RuntimeError("Video de salida vacío")
             continue
 
-        if size_out < size_in * acceptable_output_ratio() or i == len(intentos) - 1:
+        if size_out < size_in * ACCEPTABLE_OUTPUT_RATIO or i == len(intentos) - 1:
             elapsed = max(0.001, time.monotonic() - inicio)
             job.stats.update({"pct": 100, "done_bytes": size_out, "br": br, "eta": 0,
                               "speed": size_out / 1024 / 1024 / elapsed,
@@ -1971,9 +1975,8 @@ async def cb_adm_list(event):
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
-    owner_id = configured_admin_id()
-    lineas = [f"👑 Dueño: {owner_id}" if owner_id else "👑 Dueño: (no configurado)", ""]
-    admins = [a for a in admin_ids() if a != owner_id]
+    lineas = [f"👑 Dueño: {ADMIN_ID}" if ADMIN_ID else "👑 Dueño: (no configurado)", ""]
+    admins = [a for a in admin_ids() if a != ADMIN_ID]
     if admins:
         lineas.append(f"🛡 Admins ({len(admins)}):")
         for a in admins:
@@ -2016,8 +2019,7 @@ async def cb_adm_registros(event):
         return
     
     users = _stats.get("users", {})
-    owner_id = configured_admin_id()
-    admins = [a for a in admin_ids() if a != owner_id]
+    admins = [a for a in admin_ids() if a != ADMIN_ID]
     
     lineas = [
         f"👥 Usuarios totales: {len(users)}",
@@ -2118,7 +2120,7 @@ async def admin_state_input(event):
             return
         admins = _stats.setdefault("admins", [])
         if action == "add_admin":
-            if new_id == configured_admin_id():
+            if new_id == ADMIN_ID:
                 await event.respond("Ese ya es el dueño.")
                 del admin_states[uid]
                 return
@@ -2130,11 +2132,11 @@ async def admin_state_input(event):
             save_stats()
             await event.respond(f"✅ Admin agregado: {new_id}", buttons=main_kb(event.sender_id))
         else:
-            if new_id == configured_admin_id():
+            if new_id == ADMIN_ID:
                 await event.respond("No puedes quitar al dueño.")
                 del admin_states[uid]
                 return
-            if new_id in configured_extra_admin_ids():
+            if new_id in EXTRA_ADMIN_IDS:
                 await event.respond("Ese admin está configurado en el repositorio. Para quitarlo, modifica EXTRA_ADMIN_IDS.")
                 del admin_states[uid]
                 return
@@ -2315,17 +2317,13 @@ async def texto(event):
 async def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("Falta ffmpeg/ffprobe. Instálalos con: sudo apt install ffmpeg")
-    if not API_ID or not API_HASH or not BOT_TOKEN:
-        raise RuntimeError(
-            "Faltan API_ID, API_HASH o BOT_TOKEN. Configúralos como variables de entorno."
-        )
     
     log.info("Iniciando conexión con Telegram...")
     try:
         await bot.start(bot_token=BOT_TOKEN)
         yo = await bot.get_me()
         log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
-        if not configured_admin_id():
+        if not ADMIN_ID:
             log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
     except Exception as e:
         log.error(f"❌ Error crítico al conectar: {e}")
