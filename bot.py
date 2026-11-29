@@ -1216,12 +1216,12 @@ async def broadcast_all(texto, botones=None):
 # ═══════════════════════════════════════════════════════════════
 #  TECLADO FIJO (small-caps)
 # ═══════════════════════════════════════════════════════════════
-BTN_TOP = sc("📊 Top")
-BTN_HIST = sc("📜 Historial")
-BTN_COLA = sc("⏳ Cola")
-BTN_ENVIAR = sc("🗜️ Comprimir")
-BTN_SOPORTE = sc("📩 Soporte")
-BTN_ADMIN = "👤 ᴀᴅᴍɪɴ ᴘᴀɴᴇʟ"
+BTN_TOP = "📊 𝗧𝗢𝗣"
+BTN_HIST = "📜 𝗛𝗜𝗦𝗧𝗢𝗥𝗜𝗔𝗟"
+BTN_COLA = "⏳ 𝗖𝗢𝗟𝗔"
+BTN_ENVIAR = "🗜️ 𝗖𝗢𝗠𝗣𝗥𝗜𝗠𝗜𝗥"
+BTN_SOPORTE = "📩 𝗦𝗢𝗣𝗢𝗥𝗧𝗘"
+BTN_ADMIN = "👤 𝗔𝗗𝗠𝗜𝗡 𝗣𝗔𝗡𝗘𝗟"
 KB_TEXTS = {BTN_TOP, BTN_HIST, BTN_COLA, BTN_ENVIAR, BTN_SOPORTE, BTN_ADMIN}
 
 
