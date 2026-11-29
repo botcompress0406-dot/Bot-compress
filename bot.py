@@ -714,7 +714,7 @@ def _botones_progreso(paused: bool):
     if paused:
         return [[inline_button("▶️ ʀᴇᴀɴᴜᴅᴀʀ (ɪʀ ᴀʟ ᴠᴀʟʟᴀ)", b"job_resume"),
                  inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
-    return [[inline_button("⏸ ᴘᴀᴜꜱᴀʀ (ᴘɪᴇʀᴅᴇ ᴘᴜᴇꜱᴛᴏ)", b"job_pause"),
+    return [[inline_button("⏸ ᴘᴀᴜꜱᴀʀ", b"job_pause"),
              inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]]
 
 
