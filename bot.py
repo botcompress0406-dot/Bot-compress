@@ -1,11 +1,11 @@
 """
 =============================================================================
-   VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT (VERSIÓN ESTABLE)
-   - Soporte integrado (mensajes directos a admins)
-   - Historial 100% Personal
-   - Cola con auto-refresh y sistema de pausa/reanudar (pierde turno al pausar)
-   - /admin con reporte de registros y stats
-   - Anti-frizado (Timeouts en red y FFmpeg)
+   VIDEO COMPRESSOR BOT · VISUAL ESTILO JK DOWN BOT (VERSIÓN RÁPIDA)
+   - Descarga paralela acelerada (24/16/10 workers)
+   - Compresión con -tune zerolatency + x264-params
+   - Cola ilimitada por usuario (varios videos a la vez)
+   - Anti-duplicados (Telegram reentregas)
+   - Soporte integrado · Historial 100% personal · Admin panel
    - Creador: NIURCA
 =============================================================================
 """
@@ -15,8 +15,6 @@ import logging
 import os
 import re
 import shutil
-import signal
-import subprocess
 import time
 import urllib.request
 from pathlib import Path
@@ -31,7 +29,7 @@ API_ID = 37017516
 API_HASH = "4d773bfb5761096e374a2c1f9add97a4"
 BOT_TOKEN = "9226898275:AAF_ZqcI23q0MP9X4wYZu_gaXVk-fI5Jfrg"
 
-ADMIN_ID = 7935796405  # ← dueño: Niurca
+ADMIN_ID = 7935796405
 EXTRA_ADMIN_IDS = (8935843354,)
 
 bot = TelegramClient("sesion_bot", API_ID, API_HASH)
@@ -47,15 +45,15 @@ INTENTOS = {
 }
 CREATOR_TAG = "ᴄʀᴇᴀᴅᴏʀ ɴɪᴜʀᴄᴀ"
 
-# Telegram admite solicitudes de descarga de hasta 512 KiB. Fijarlo
-# explícitamente evita que cambios de versión de Telethon reduzcan el tamaño
-# de cada petición y degraden drásticamente la velocidad en vídeos grandes.
 DOWNLOAD_REQUEST_SIZE = 512 * 1024
 ACCEPTABLE_OUTPUT_RATIO = 0.98
 SCALE_FLAGS = "fast_bilinear"
+X264_TUNE_PARAMS = "ref=1:bframes=0:rc-lookahead=0:sync-lookahead=0:aq-mode=0"
+
 
 class JobSkipped(Exception):
     pass
+
 
 # ═══════════════════════════════════════════════════════════════
 #  ESTADÍSTICAS + ADMINS + MANTENIMIENTO
@@ -108,14 +106,12 @@ def es_admin(user_id):
 
 
 def esta_bloqueado(user_id):
-    """Indica si el usuario está bloqueado; los administradores siempre pasan."""
     if not user_id or es_admin(user_id):
         return False
     return str(user_id) in _stats.get("baneados", {})
 
 
 async def resolver_usuario(identificador):
-    """Resuelve un ID o @username usando registros locales y Telegram."""
     valor = (identificador or "").strip()
     if valor.startswith("@"):
         valor = valor[1:]
@@ -217,7 +213,6 @@ _BOLD_UI_MAP.update(str.maketrans({
 
 
 def titulo_ui(value: str) -> str:
-    """Convierte solo los encabezados al estilo grueso de la botonera."""
     return str(value).translate(_BOLD_UI_MAP)
 
 
@@ -228,7 +223,6 @@ _SMALL_CAPS_TO_PLAIN = sorted(
 
 
 def boton_ui(value: str) -> str:
-    """Normaliza small-caps antiguas y aplica la tipografía gruesa del bot."""
     plain = str(value)
     for small_caps, normal in _SMALL_CAPS_TO_PLAIN:
         plain = plain.replace(small_caps, normal)
@@ -240,12 +234,12 @@ def inline_button(label, data):
 
 
 def texto_ui(value: str) -> str:
-    """Aplica el estilo grueso al texto visible sin modificar tokens protegidos."""
     chunks = PRESERVED_UI_TOKEN.split(str(value))
     return "".join(
         chunk if index % 2 else boton_ui(chunk)
         for index, chunk in enumerate(chunks)
     )
+
 
 PRESERVED_UI_TOKEN = re.compile(
     r"(https?://[^\s<>]+|@[a-zA-Z0-9_]+|\x00[^\x00]+\x00"
@@ -405,6 +399,7 @@ def available_qualities(size, dur, dims):
 # ═══════════════════════════════════════════════════════════════
 def _probe_ffprobe(entrada):
     try:
+        import subprocess
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=width,height",
@@ -422,6 +417,7 @@ def _probe_ffprobe(entrada):
 
 def _probe_ffmpeg(entrada):
     try:
+        import subprocess
         r = subprocess.run(["ffmpeg", "-hide_banner", "-i", entrada],
                            capture_output=True, text=True, timeout=15)
         m = re.search(r"(\d{2,5})x(\d{2,5})", r.stderr)
@@ -440,6 +436,7 @@ def obtener_dimensiones(entrada):
 
 def duracion_video(entrada):
     try:
+        import subprocess
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", entrada],
@@ -452,6 +449,7 @@ def duracion_video(entrada):
 
 def validar_video(path):
     try:
+        import subprocess
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", path],
@@ -475,6 +473,7 @@ def validar_video(path):
 
 def crear_miniatura(video, thumb):
     try:
+        import subprocess
         r = subprocess.run(
             ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
              "-ss", "1", "-i", video, "-frames:v", "1",
@@ -539,6 +538,13 @@ class ColaGlobal:
     async def agregar(self, item):
         async with self.lock:
             self.items.append(item)
+        await self._broadcast()
+
+    async def cancelar_item_por_msg(self, user_id, msg_id):
+        """Cancela SOLO el item del usuario cuyo mensaje coincide con msg_id."""
+        async with self.lock:
+            self.items = [i for i in self.items
+                          if not (i["user_id"] == user_id and i.get("msg_id") == msg_id)]
         await self._broadcast()
 
     async def cancelar_silencioso(self, user_id):
@@ -634,13 +640,13 @@ class ColaGlobal:
                     f"📁 {{mono:{item['name']}}}",
                     f"🎯 {item['calidad']}ᴘ · {fmt_size(item['size'])}",
                     "",
-                    f"📍 Estás en la posición #{pos} de {total}",
+                    f"📍 Tu video está en la cola #{pos} de {total}",
                     "",
                     "🎛 Se actualiza en tiempo real.",
                     "",
                     CREATOR_TAG,
                 ]),
-                buttons=[[inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"cancel:queue")]],
+                buttons=[[inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ ᴇꜱᴛᴇ", b"cancel:queue")]],
                 parse_mode="html",
             )
         except Exception:
@@ -777,12 +783,16 @@ async def descargar_con_pausa(job: Job, message, path):
     if not total:
         raise RuntimeError("Telegram no informó el tamaño del vídeo")
 
-    request_size = 512 * 1024
-    # Modo agresivo: más rangos simultáneos ayudan a vencer la latencia de
-    # Telegram. Cada petición sigue usando el máximo permitido de 512 KiB y
-    # los datos se escriben directamente en disco, sin cargar el vídeo en RAM.
+    request_size = DOWNLOAD_REQUEST_SIZE
     range_size = 4 * 1024 * 1024
-    workers_count = 12 if total >= 256 * 1024 * 1024 else 8
+    # ── MÁS PARALELISMO = MÁS VELOCIDAD ──
+    if total >= 128 * 1024 * 1024:
+        workers_count = 24
+    elif total >= 32 * 1024 * 1024:
+        workers_count = 16
+    else:
+        workers_count = 10
+
     ranges = [(start, min(total, start + range_size))
               for start in range(0, total, range_size)]
     state_path = path + ".parts.json"
@@ -822,13 +832,8 @@ async def descargar_con_pausa(job: Job, message, path):
     state_lock = asyncio.Lock()
 
     if done:
-        job.stats = {
-            "pct": done / total * 100,
-            "done": done,
-            "total": total,
-            "speed": 0,
-            "eta": 0,
-        }
+        job.stats = {"pct": done / total * 100, "done": done,
+                     "total": total, "speed": 0, "eta": 0}
         await _render_progress(job)
 
     async def report(bytes_done):
@@ -844,8 +849,7 @@ async def descargar_con_pausa(job: Job, message, path):
             remaining = max(0, total - done)
             job.stats = {
                 "pct": done / total * 100,
-                "done": done,
-                "total": total,
+                "done": done, "total": total,
                 "speed": speed_bytes / 1024 / 1024,
                 "eta": int(remaining / speed_bytes) if speed_bytes else 0,
             }
@@ -892,14 +896,14 @@ async def descargar_con_pausa(job: Job, message, path):
                 async with state_lock:
                     completed.add(start)
                     Path(state_path).write_text(json.dumps({
-                        "total": total,
-                        "range_size": range_size,
+                        "total": total, "range_size": range_size,
                         "completed": sorted(completed),
                     }), encoding="utf-8")
             finally:
                 queue.task_done()
 
-    tasks = [asyncio.create_task(descargar_rango()) for _ in range(min(workers_count, len(ranges)))]
+    tasks = [asyncio.create_task(descargar_rango())
+             for _ in range(min(workers_count, len(ranges)))]
     try:
         await asyncio.gather(*tasks)
     except BaseException:
@@ -938,6 +942,7 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
                      "processed": 0, "duration": dur_total,
                      "attempt": i + 1, "attempts": len(intentos)}
         await _render_progress(job)
+
         cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-nostats",
                "-stats_period", "1", "-progress", "pipe:1", "-i", entrada]
         if dims_out:
@@ -945,13 +950,16 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         cmd += [
             "-map", "0:v:0", "-map", "0:a:0?",
             "-sn", "-dn",
-            "-c:v", "libx264", "-preset", preset,
+            "-c:v", "libx264",
+            "-preset", preset,
+            "-tune", "zerolatency",
             "-b:v", f"{br}k",
             "-maxrate", f"{int(br * 1.3)}k",
             "-bufsize", f"{br * 2}k",
             "-pix_fmt", "yuv420p", "-profile:v", "main",
             "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
             "-threads", "0",
+            "-x264-params", X264_TUNE_PARAMS,
             "-c:a", "aac", "-b:a", f"{br_a}k",
         ]
         if mono:
@@ -966,7 +974,6 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
         error_tail = bytearray()
 
         async def leer_errores():
-            # Drenar stderr evita que FFmpeg se bloquee si se llena la tubería.
             while True:
                 chunk = await proc.stderr.read(4096)
                 if not chunk:
@@ -987,7 +994,6 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
                 if key != "progress":
                     continue
                 try:
-                    # Ambos campos de FFmpeg están expresados en microsegundos.
                     raw_time = datos.get("out_time_us", datos.get("out_time_ms", "0"))
                     processed = max(0.0, int(raw_time) / 1_000_000)
                 except (TypeError, ValueError):
@@ -998,7 +1004,6 @@ async def comprimir(job: Job, entrada, salida, calidad, dims):
                     bytes_out = os.path.getsize(salida) if os.path.exists(salida) else 0
                 elapsed = max(0.001, time.monotonic() - inicio)
                 encoded = min(processed, dur_total) if dur_total > 0 else processed
-                # Reservar 100% para cuando el proceso y la validación terminen bien.
                 pct = min(99.9, encoded / dur_total * 100) if dur_total > 0 else 0
                 eta = int(max(0, dur_total - encoded) * elapsed / encoded) if encoded > 0 else 0
                 job.stats.update({"pct": pct, "done_bytes": bytes_out, "br": br,
@@ -1097,7 +1102,7 @@ async def ejecutar_item(job: Job):
         )
 
     carpeta = dato.get("carpeta") or os.path.abspath(
-        f"descargas_{user_id}_{int(time.time())}"
+        f"descargas_{user_id}_{int(time.time())}_{item.get('msg_id', 0)}"
     )
     os.makedirs(carpeta, exist_ok=True)
     nombre_limpio = re.sub(r"[^\w\-_\. ]", "_", nombre)
@@ -1188,9 +1193,6 @@ async def ejecutar_item(job: Job):
         CREATOR_TAG,
     ])
 
-    # Telegram no siempre detecta correctamente duración y miniatura de un
-    # MP4 recién generado. Declaramos los atributos del video y adjuntamos
-    # una miniatura JPEG creada desde un fotograma real.
     video_duration = max(1, int(round(await asyncio.to_thread(duracion_video, salida))))
     video_dims = await asyncio.to_thread(obtener_dimensiones, salida) or (0, 0)
     thumb_path = os.path.join(carpeta, "thumb.jpg")
@@ -1310,7 +1312,7 @@ async def broadcast_all(texto, botones=None):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  TECLADO FIJO (small-caps)
+#  TECLADO FIJO
 # ═══════════════════════════════════════════════════════════════
 BTN_TOP = "📊 𝗧𝗢𝗣"
 BTN_HIST = "📜 𝗛𝗜𝗦𝗧𝗢𝗥𝗜𝗔𝗟"
@@ -1338,6 +1340,32 @@ _ultimos_start = {}
 _starts_procesados = {}
 
 
+# ── Anti-duplicados genérico (Telegram puede reentregar updates) ──
+_dup_lock = asyncio.Lock()
+_dup_cache: dict = {}
+DUP_WINDOW = 10
+
+
+async def es_duplicado(event) -> bool:
+    msg = getattr(event, "message", None)
+    msg_id = getattr(msg, "id", None) if msg else None
+    if msg_id is None:
+        return False
+    key = (event.chat_id, msg_id)
+    now = time.monotonic()
+    async with _dup_lock:
+        prev = _dup_cache.get(key)
+        if prev is not None and now - prev < DUP_WINDOW:
+            return True
+        _dup_cache[key] = now
+        if len(_dup_cache) > 3000:
+            cutoff = now - DUP_WINDOW * 6
+            for k, v in list(_dup_cache.items()):
+                if v < cutoff:
+                    del _dup_cache[k]
+    return False
+
+
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and esta_bloqueado(e.sender_id)))
 async def usuario_bloqueado(event):
@@ -1354,7 +1382,6 @@ async def callback_usuario_bloqueado(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^broadcast_reply$"))
 async def cb_broadcast_reply(event):
-    """Permite responder directamente a un anuncio recibido por un usuario."""
     if esta_bloqueado(event.sender_id):
         await event.answer("🚫 Tu acceso a este bot está baneado", alert=True)
         return
@@ -1383,6 +1410,7 @@ async def cb_broadcast_reply(event):
         parse_mode="html",
         buttons=main_kb(event.sender_id),
     )
+
 
 # ═══════════════════════════════════════════════════════════════
 #  /start
@@ -1434,9 +1462,7 @@ async def cmd_start(event):
         )
         return
 
-    lineas = [
-        f"👤 {display}",
-    ]
+    lineas = [f"👤 {display}"]
     if username:
         lineas.append(f"🔗 @{username}")
     lineas.append(f"🆔 {{mono:{uid}}}")
@@ -1455,11 +1481,13 @@ async def cmd_start(event):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  BOTONES DEL TECLADO
+#  BOTONES DEL TECLADO (con dedup)
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_ENVIAR))
 async def kb_enviar(event):
+    if await es_duplicado(event):
+        return
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.respond(
             card("🔧 ᴍᴀɴᴛᴇɴɪᴍɪᴇɴᴛᴏ", [
@@ -1487,6 +1515,8 @@ async def kb_enviar(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_SOPORTE))
 async def kb_soporte(event):
+    if await es_duplicado(event):
+        return
     user_states[event.sender_id] = {"action": "support"}
     await event.respond(
         card("📩 ꜱᴏᴘᴏʀᴛᴇ", [
@@ -1504,6 +1534,8 @@ async def kb_soporte(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_ADMIN))
 async def kb_admin_panel(event):
+    if await es_duplicado(event):
+        return
     if not es_admin(event.sender_id):
         await event.respond("❌ acceso denegado ❌")
         return
@@ -1513,6 +1545,8 @@ async def kb_admin_panel(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_TOP))
 async def kb_top(event):
+    if await es_duplicado(event):
+        return
     users = [u for u in _stats["users"].values() if u.get("count", 0) > 0]
     if not users:
         texto = card("📊 ᴛᴏᴘ ᴜꜱᴏ", [
@@ -1538,6 +1572,8 @@ async def kb_top(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_HIST))
 async def kb_hist(event):
+    if await es_duplicado(event):
+        return
     uid = event.sender_id
     items = [h for h in _stats["historial"] if h.get("user_id") == uid][:15]
     titulo = "📜 ᴛᴜ ʜɪꜱᴛᴏʀɪᴀʟ"
@@ -1552,10 +1588,8 @@ async def kb_hist(event):
     lineas = [f"📁 {len(items)} entradas · toca para reenviar", ""]
     botones = []
     for h in items:
-        fecha = time.strftime("%d/%m %H:%M", time.localtime(h["ts"]))
         nm = (h.get("filename") or "video")[:28]
         label = f"🎬 {nm} · {fmt_size(h['comprimido'])} · {h['calidad']}ᴘ"
-
         if h.get("msg_id"):
             botones.append([inline_button(label, f"hist_item:{h['msg_id']}:{h.get('chat_id', 0)}".encode())])
     botones.append([inline_button("✖ ᴄᴇʀʀᴀʀ", b"cerrar")])
@@ -1566,6 +1600,8 @@ async def kb_hist(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_COLA))
 async def kb_cola(event):
+    if await es_duplicado(event):
+        return
     items_snap, proc = await cola.snapshot()
     msg = await event.respond(
         cola._texto_cola(items_snap, proc),
@@ -1587,17 +1623,13 @@ async def cb_job_pause(event):
     if job.paused:
         await event.answer("Ya está pausado")
         return
-
     job.paused = True
     job.skipped = True
     job.pause_evt.set()
-
     if job.ffmpeg_proc:
         try: job.ffmpeg_proc.kill()
         except Exception: pass
-
     cola.paused_items[event.sender_id] = job
-
     await event.answer("⏸ Pausado. Has perdido tu turno.")
     try:
         await event.edit(
@@ -1607,7 +1639,8 @@ async def cb_job_pause(event):
                 "",
                 CREATOR_TAG
             ]),
-            buttons=[[inline_button("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"), inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]],
+            buttons=[[inline_button("▶️ ʀᴇᴀɴᴜᴅᴀʀ", b"job_resume"),
+                      inline_button("❌ ᴄᴀɴᴄᴇʟᴀʀ", b"job_cancel")]],
             parse_mode="html"
         )
     except Exception: pass
@@ -1617,17 +1650,15 @@ async def cb_job_pause(event):
 async def cb_job_resume(event):
     uid = event.sender_id
     job = cola.paused_items.pop(uid, None)
-
     if not job:
         await event.answer("No tienes trabajos pausados.", alert=True)
         return
-
     job.paused = False
     job.skipped = False
     job.item["event"] = event
+    job.item["msg_id"] = event.msg_id
     job.item["added_at"] = time.time()
     await cola.agregar(job.item)
-
     await event.answer("▶️ Reanudado. Añadido al final de la cola.")
     try:
         await event.edit(
@@ -1645,22 +1676,20 @@ async def cb_job_resume(event):
 @bot.on(events.CallbackQuery(pattern=rb"^job_cancel$"))
 async def cb_job_cancel(event):
     uid = event.sender_id
-
     if uid in cola.paused_items:
         p_job = cola.paused_items.pop(uid)
         if p_job.item.get("dato") and p_job.item["dato"].get("carpeta"):
             shutil.rmtree(p_job.item["dato"]["carpeta"], ignore_errors=True)
         await event.answer("❌ Cancelado (desde pausa)")
         try:
-            await event.edit(card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ", ["Trabajo eliminado.", "", CREATOR_TAG]), parse_mode="html")
+            await event.edit(card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ",
+                ["Trabajo eliminado.", "", CREATOR_TAG]), parse_mode="html")
         except Exception: pass
         return
-
     job = current_job
     if not job or job.user_id != uid:
         await event.answer("No es tu trabajo", alert=True)
         return
-
     job.cancelled = True
     job.pause_evt.set()
     if job.ffmpeg_proc:
@@ -1685,13 +1714,14 @@ async def cb_cerrar(event):
 @bot.on(events.CallbackQuery(pattern=rb"^cancel:queue$"))
 async def cb_cancel_queue(event):
     await event.answer()
-    await cola.cancelar_silencioso(event.sender_id)
+    # Cancela SOLO el item específico (permite varios videos en cola)
+    await cola.cancelar_item_por_msg(event.sender_id, event.msg_id)
     try:
         await event.edit(
             card("❌ ᴄᴀɴᴄᴇʟᴀᴅᴏ", [
-                "Saliste de la cola.",
+                "Este video salió de la cola.",
                 "",
-                "Envía otro video cuando quieras.",
+                "Los demás siguen en cola.",
                 "",
                 CREATOR_TAG,
             ]),
@@ -1715,7 +1745,7 @@ async def cb_hist_item(event):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  RECEPCIÓN DE VIDEO
+#  RECEPCIÓN DE VIDEO  (cola ilimitada)
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.message and e.message.file is not None))
@@ -1741,25 +1771,6 @@ async def recibir(event):
     if not mime.startswith("video/") and not lname.endswith(EXT):
         await event.respond("🚫 Eso no parece ser un video.")
         return
-
-    if await cola.esta_procesando(event.sender_id):
-        await event.respond(
-            card("⏳ ᴇꜱᴘᴇʀᴀ", [
-                "Tu video anterior se está procesando.",
-                "Espera a que termine y envía el nuevo.",
-                "",
-                CREATOR_TAG,
-            ]),
-            parse_mode="html",
-        )
-        return
-
-    await cola.cancelar_silencioso(event.sender_id)
-
-    key = (event.chat_id, event.sender_id)
-    old = videos.pop(key, None)
-    if old and old.get("carpeta"):
-        shutil.rmtree(old["carpeta"], ignore_errors=True)
 
     size = f.size or 0
     w = getattr(f, "width", None)
@@ -1818,7 +1829,11 @@ async def recibir(event):
 
     aviso = await event.respond(card("🎬 ᴠɪᴅᴇᴏ ᴅᴇᴛᴇᴄᴛᴀᴅᴏ", lineas),
                                 buttons=botones, parse_mode="html")
-    videos[key] = {
+
+    # Clave única por mensaje → permite varios videos por usuario
+    videos[(event.chat_id, aviso.id)] = {
+        "chat_id": event.chat_id,
+        "user_id": event.sender_id,
         "carpeta": None, "entrada": None, "dims": dims, "size": size,
         "name": nombre, "dur": dur, "msg": event.message,
         "aviso_id": aviso.id, "disponibles": disponibles,
@@ -1830,7 +1845,7 @@ async def elegir(event):
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.answer("Mantenimiento activo.", alert=True)
         return
-    key = (event.chat_id, event.sender_id)
+    key = (event.chat_id, event.msg_id)
     dato = videos.get(key)
     if not dato:
         await event.answer("Envía un video primero.", alert=True)
@@ -1867,7 +1882,7 @@ async def elegir(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^no$|^cancel$"))
 async def cancelar(event):
-    key = (event.chat_id, event.sender_id)
+    key = (event.chat_id, event.msg_id)
     dato = videos.pop(key, None)
     if dato and dato.get("carpeta"):
         shutil.rmtree(dato["carpeta"], ignore_errors=True)
@@ -1881,23 +1896,18 @@ async def aceptar(event):
         await event.answer("Mantenimiento activo.", alert=True)
         return
     calidad = int(re.match(rb"^ok:(\d+)$", event.data).group(1))
-    key = (event.chat_id, event.sender_id)
+    key = (event.chat_id, event.msg_id)
     dato = videos.get(key)
     if not dato:
         await event.answer("Sesión expirada.", alert=True)
         return
-    if await cola.esta_procesando(event.sender_id):
-        await event.answer("Tu video anterior aún se procesa.", alert=True)
-        return
-    pos, _ = await cola.posicion(event.sender_id)
-    if pos is not None:
-        await event.answer("Ya tienes un video en cola.", alert=True)
-        return
+
     size = dato["size"]
     est = estimar_salida(size, dato["dur"], calidad)
     if size and est >= size:
         await event.answer("Esta calidad no reduciría el tamaño.", alert=True)
         return
+
     await event.answer()
     await cola.agregar({
         "user_id": event.sender_id,
@@ -1908,8 +1918,10 @@ async def aceptar(event):
         "dato": dato,
         "event": event,
         "msg": dato["msg"],
+        "msg_id": event.msg_id,
         "added_at": time.time(),
     })
+    videos.pop(key, None)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -2162,31 +2174,22 @@ async def cb_adm_registros(event):
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
-
     users = _stats.get("users", {})
     admins = [a for a in admin_ids() if a != ADMIN_ID]
-
-    lineas = [
-        f"👥 Usuarios totales: {len(users)}",
-        f"🛡 Admins extra: {len(admins)}",
-        ""
-    ]
-
+    lineas = [f"👥 Usuarios totales: {len(users)}",
+              f"🛡 Admins extra: {len(admins)}", ""]
     if admins:
         lineas.append("🛡 ʟɪꜱᴛᴀ ᴅᴇ ᴀᴅᴍɪɴꜱ:")
         for a in admins:
             lineas.append(f"• {a}")
         lineas.append("")
-
     activos = sorted(users.items(), key=lambda x: x[1].get("count", 0), reverse=True)
     if activos:
         lineas.append("📊 ᴜꜱᴜᴀʀɪᴏꜱ ᴍÁꜱ ᴀᴄᴛɪᴠᴏꜱ:")
         for uid, u in activos[:10]:
             nm = u.get("name") or u.get("username") or "Anon"
             lineas.append(f"• {nm} ({uid}) · {u.get('count', 0)}×")
-
     lineas += ["", CREATOR_TAG]
-
     await event.answer()
     await event.edit(card("📋 ʀᴇɢɪꜱᴛʀᴏꜱ", lineas), parse_mode="html")
 
@@ -2217,20 +2220,16 @@ async def cb_support_reply(event):
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
-
     match = re.match(rb"^support_reply:(\d+)$", event.data or b"")
     if not match:
         await event.answer("Solicitud inválida.", alert=True)
         return
-
     target_id = int(match.group(1))
     admin_states[event.sender_id] = {
         "action": "support_reply",
         "target_id": target_id,
     }
     await event.answer()
-    # No reemplazar el aviso original: así el admin conserva el contexto y
-    # puede volver a pulsar el botón si necesita enviar otra respuesta.
     await event.respond(
         card("↩️ ʀᴇꜱᴘᴜᴇꜱᴛᴀ ᴅᴇ ꜱᴏᴘᴏʀᴛᴇ", [
             f"🆔 Usuario: {{mono:{target_id}}}",
@@ -2247,7 +2246,8 @@ async def cb_support_reply(event):
 
 
 @bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.is_private and e.sender_id in admin_states))
+    func=lambda e: e.is_private and e.sender_id in admin_states
+    and e.raw_text and e.raw_text not in KB_TEXTS))
 async def admin_state_input(event):
     uid = event.sender_id
     state = admin_states[uid]
@@ -2284,7 +2284,7 @@ async def admin_state_input(event):
                 del admin_states[uid]
                 return
             if new_id in EXTRA_ADMIN_IDS:
-                await event.respond("Ese admin está configurado en el repositorio. Para quitarlo, modifica EXTRA_ADMIN_IDS.")
+                await event.respond("Ese admin está configurado en el repositorio.")
                 del admin_states[uid]
                 return
             if new_id not in admins:
@@ -2298,10 +2298,6 @@ async def admin_state_input(event):
         return
 
     if action in ("ban_user", "unban_user"):
-        if text == "/cancelar":
-            del admin_states[uid]
-            await event.respond("✓ ᴄᴀɴᴄᴇʟᴀᴅᴏ.", buttons=main_kb(event.sender_id))
-            return
         objetivo = await resolver_usuario(text)
         if not objetivo:
             await event.respond("❌ No encontré ese usuario. Envía un ID o @username válido.")
@@ -2356,7 +2352,7 @@ async def admin_state_input(event):
                 parse_mode="html",
             )
             await event.respond(
-                f"✓ ʀᴇѕᴘᴜᴇѕᴛᴀ ᴇɴᴠɪᴀᴅᴀ ᴀ {{Mono:{target_id}}}.",
+                f"✓ ʀᴇѕᴘᴜᴇѕᴛᴀ ᴇɴᴠɪᴀᴅᴀ ᴀ {{mono:{target_id}}}.",
                 buttons=main_kb(event.sender_id),
             )
         except Exception as e:
@@ -2463,9 +2459,6 @@ async def user_state_input(event):
     and e.sender_id not in admin_states
     and e.sender_id not in user_states))
 async def texto(event):
-    # No responder a texto libre: evita enviar automáticamente el mensaje
-    # “Envía un video para empezar”. Los botones y el flujo de Soporte tienen
-    # sus propios manejadores y siguen funcionando normalmente.
     return
 
 
@@ -2473,7 +2466,6 @@ async def texto(event):
 #  SERVIDOR HTTP PARA HOSTING
 # ═══════════════════════════════════════════════════════════════
 async def _health_client(reader, writer):
-    """Responde a los health checks de Render, Railway, Fly.io y similares."""
     try:
         await asyncio.wait_for(reader.read(2048), timeout=5)
         body = b"ok\n"
@@ -2502,7 +2494,6 @@ async def iniciar_servidor_health():
 
 
 async def mantener_instancia_activa():
-    """Hace tráfico entrante periódico en Render si el host expone una URL."""
     url = (os.environ.get("HEALTHCHECK_URL") or
            os.environ.get("RENDER_EXTERNAL_URL"))
     if not url:
@@ -2511,9 +2502,7 @@ async def mantener_instancia_activa():
     while True:
         await asyncio.sleep(5 * 60)
         try:
-            await asyncio.to_thread(
-                urllib.request.urlopen, url, timeout=15
-            )
+            await asyncio.to_thread(urllib.request.urlopen, url, timeout=15)
             log.debug("Health ping enviado a %s", url)
         except Exception as exc:
             log.warning("Health ping falló: %s", exc)
@@ -2535,16 +2524,14 @@ async def main():
                 await bot.start(bot_token=BOT_TOKEN)
                 yo = await bot.get_me()
                 log.info("✅ Bot @%s funcionando · CREADOR NIURCA", yo.username)
-                if not ADMIN_ID:
-                    log.warning("⚠️ ADMIN_ID=0 · /admin desactivado. Pon tu ID en el archivo.")
                 break
             except FloodWaitError as exc:
                 wait = max(1, int(getattr(exc, "seconds", 60)))
-                log.error("Telegram impuso FloodWait: esperando %s segundos sin cerrar el bot.", wait)
+                log.error("FloodWait: esperando %s segundos sin cerrar el bot.", wait)
                 await bot.disconnect()
                 await asyncio.sleep(wait)
             except Exception as exc:
-                log.error("Error de conexión con Telegram: %s. Reintentando en 30 segundos.", exc)
+                log.error("Error de conexión: %s. Reintentando en 30s.", exc)
                 await bot.disconnect()
                 await asyncio.sleep(30)
 
