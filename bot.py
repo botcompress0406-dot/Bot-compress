@@ -4,7 +4,7 @@
    - Descarga paralela acelerada (24/16/10 workers)
    - Compresión con -tune zerolatency + x264-params
    - Cola ilimitada por usuario (varios videos a la vez)
-   - Anti-duplicados (Telegram reentregas)
+   - Anti-duplicados ROBUSTO (ID + contenido + callbacks)
    - Soporte integrado · Historial 100% personal · Admin panel
    - Creador: NIURCA
 =============================================================================
@@ -785,7 +785,6 @@ async def descargar_con_pausa(job: Job, message, path):
 
     request_size = DOWNLOAD_REQUEST_SIZE
     range_size = 4 * 1024 * 1024
-    # ── MÁS PARALELISMO = MÁS VELOCIDAD ──
     if total >= 128 * 1024 * 1024:
         workers_count = 24
     elif total >= 32 * 1024 * 1024:
@@ -1340,25 +1339,66 @@ _ultimos_start = {}
 _starts_procesados = {}
 
 
-# ── Anti-duplicados genérico (Telegram puede reentregar updates) ──
+# ── Anti-duplicados ROBUSTO (ID + contenido + callbacks) ──
 _dup_lock = asyncio.Lock()
 _dup_cache: dict = {}
-DUP_WINDOW = 10
+DUP_WINDOW = 15          # ventana de bloqueo en segundos
+DUP_CONTENT_WINDOW = 4   # ventana para clicks repetidos de botón
 
 
-async def es_duplicado(event) -> bool:
+async def es_duplicado(event, content_key: str = None) -> bool:
+    """Detecta duplicados por message_id Y por contenido (botones)."""
+    now = time.monotonic()
+    keys = []
+
+    chat_id = getattr(event, "chat_id", None)
     msg = getattr(event, "message", None)
     msg_id = getattr(msg, "id", None) if msg else None
-    if msg_id is None:
+    if msg_id is not None and chat_id is not None:
+        keys.append(("id", chat_id, msg_id))
+
+    if content_key:
+        uid = getattr(event, "sender_id", None)
+        if uid is not None and chat_id is not None:
+            keys.append(("txt", chat_id, uid, content_key))
+
+    if not keys:
         return False
-    key = (event.chat_id, msg_id)
+
+    async with _dup_lock:
+        for key in keys:
+            prev = _dup_cache.get(key)
+            if prev is None:
+                continue
+            ventana = DUP_CONTENT_WINDOW if key[0] == "txt" else DUP_WINDOW
+            if now - prev < ventana:
+                return True
+        for key in keys:
+            _dup_cache[key] = now
+        if len(_dup_cache) > 6000:
+            cutoff = now - DUP_WINDOW * 6
+            for k, v in list(_dup_cache.items()):
+                if v < cutoff:
+                    del _dup_cache[k]
+    return False
+
+
+async def es_duplicado_cb(event, data_key: bytes = None) -> bool:
+    """Deduplicación para CallbackQuery (botones inline)."""
     now = time.monotonic()
+    uid = getattr(event, "sender_id", None)
+    chat_id = getattr(event, "chat_id", None)
+    msg_id = getattr(event, "msg_id", None)
+    data = data_key if data_key is not None else getattr(event, "data", b"")
+    if uid is None or chat_id is None or msg_id is None:
+        return False
+    key = ("cb", chat_id, uid, msg_id, bytes(data))
     async with _dup_lock:
         prev = _dup_cache.get(key)
-        if prev is not None and now - prev < DUP_WINDOW:
+        if prev is not None and now - prev < 3.0:
             return True
         _dup_cache[key] = now
-        if len(_dup_cache) > 3000:
+        if len(_dup_cache) > 6000:
             cutoff = now - DUP_WINDOW * 6
             for k, v in list(_dup_cache.items()):
                 if v < cutoff:
@@ -1384,6 +1424,9 @@ async def callback_usuario_bloqueado(event):
 async def cb_broadcast_reply(event):
     if esta_bloqueado(event.sender_id):
         await event.answer("🚫 Tu acceso a este bot está baneado", alert=True)
+        return
+    if await es_duplicado_cb(event):
+        await event.answer()
         return
     mensaje_anuncio = getattr(event, "message", None)
     anuncio = (
@@ -1417,6 +1460,8 @@ async def cb_broadcast_reply(event):
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True, pattern=r"^/start(?:\s|$)"))
 async def cmd_start(event):
+    if not event.is_private:
+        return
     ahora = time.monotonic()
     sender_id = event.sender_id
     mensaje_id = getattr(getattr(event, "message", None), "id", None)
@@ -1481,12 +1526,12 @@ async def cmd_start(event):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  BOTONES DEL TECLADO (con dedup)
+#  BOTONES DEL TECLADO (con dedup robusto)
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_ENVIAR))
 async def kb_enviar(event):
-    if await es_duplicado(event):
+    if await es_duplicado(event, content_key="BTN_ENVIAR"):
         return
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.respond(
@@ -1515,7 +1560,7 @@ async def kb_enviar(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_SOPORTE))
 async def kb_soporte(event):
-    if await es_duplicado(event):
+    if await es_duplicado(event, content_key="BTN_SOPORTE"):
         return
     user_states[event.sender_id] = {"action": "support"}
     await event.respond(
@@ -1534,7 +1579,7 @@ async def kb_soporte(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_ADMIN))
 async def kb_admin_panel(event):
-    if await es_duplicado(event):
+    if await es_duplicado(event, content_key="BTN_ADMIN"):
         return
     if not es_admin(event.sender_id):
         await event.respond("❌ acceso denegado ❌")
@@ -1545,7 +1590,7 @@ async def kb_admin_panel(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_TOP))
 async def kb_top(event):
-    if await es_duplicado(event):
+    if await es_duplicado(event, content_key="BTN_TOP"):
         return
     users = [u for u in _stats["users"].values() if u.get("count", 0) > 0]
     if not users:
@@ -1572,7 +1617,7 @@ async def kb_top(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_HIST))
 async def kb_hist(event):
-    if await es_duplicado(event):
+    if await es_duplicado(event, content_key="BTN_HIST"):
         return
     uid = event.sender_id
     items = [h for h in _stats["historial"] if h.get("user_id") == uid][:15]
@@ -1600,7 +1645,7 @@ async def kb_hist(event):
 @bot.on(events.NewMessage(incoming=True,
     func=lambda e: e.is_private and e.raw_text == BTN_COLA))
 async def kb_cola(event):
-    if await es_duplicado(event):
+    if await es_duplicado(event, content_key="BTN_COLA"):
         return
     items_snap, proc = await cola.snapshot()
     msg = await event.respond(
@@ -1616,6 +1661,9 @@ async def kb_cola(event):
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.CallbackQuery(pattern=rb"^job_pause$"))
 async def cb_job_pause(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     job = current_job
     if not job or job.user_id != event.sender_id:
         await event.answer("No es tu trabajo", alert=True)
@@ -1648,6 +1696,9 @@ async def cb_job_pause(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^job_resume$"))
 async def cb_job_resume(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     uid = event.sender_id
     job = cola.paused_items.pop(uid, None)
     if not job:
@@ -1675,6 +1726,9 @@ async def cb_job_resume(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^job_cancel$"))
 async def cb_job_cancel(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     uid = event.sender_id
     if uid in cola.paused_items:
         p_job = cola.paused_items.pop(uid)
@@ -1713,8 +1767,10 @@ async def cb_cerrar(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^cancel:queue$"))
 async def cb_cancel_queue(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     await event.answer()
-    # Cancela SOLO el item específico (permite varios videos en cola)
     await cola.cancelar_item_por_msg(event.sender_id, event.msg_id)
     try:
         await event.edit(
@@ -1733,6 +1789,9 @@ async def cb_cancel_queue(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^hist_item:(\d+):(-?\d+)$"))
 async def cb_hist_item(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     m = re.match(rb"^hist_item:(\d+):(-?\d+)$", event.data)
     msg_id = int(m.group(1))
     chat_id = int(m.group(2)) or event.chat_id
@@ -1748,7 +1807,7 @@ async def cb_hist_item(event):
 #  RECEPCIÓN DE VIDEO  (cola ilimitada)
 # ═══════════════════════════════════════════════════════════════
 @bot.on(events.NewMessage(incoming=True,
-    func=lambda e: e.message and e.message.file is not None))
+    func=lambda e: e.is_private and e.message and e.message.file is not None))
 async def recibir(event):
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.respond(
@@ -1762,6 +1821,10 @@ async def recibir(event):
             ]),
             parse_mode="html",
         )
+        return
+
+    # ⬇️ Anti-duplicado por si Telegram reentrega el vídeo
+    if await es_duplicado(event, content_key="recibir_video"):
         return
 
     f = event.message.file
@@ -1830,7 +1893,6 @@ async def recibir(event):
     aviso = await event.respond(card("🎬 ᴠɪᴅᴇᴏ ᴅᴇᴛᴇᴄᴛᴀᴅᴏ", lineas),
                                 buttons=botones, parse_mode="html")
 
-    # Clave única por mensaje → permite varios videos por usuario
     videos[(event.chat_id, aviso.id)] = {
         "chat_id": event.chat_id,
         "user_id": event.sender_id,
@@ -1842,6 +1904,9 @@ async def recibir(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^(360|480|720|1080)$"))
 async def elegir(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.answer("Mantenimiento activo.", alert=True)
         return
@@ -1882,6 +1947,9 @@ async def elegir(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^no$|^cancel$"))
 async def cancelar(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     key = (event.chat_id, event.msg_id)
     dato = videos.pop(key, None)
     if dato and dato.get("carpeta"):
@@ -1892,6 +1960,9 @@ async def cancelar(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^ok:(\d+)$"))
 async def aceptar(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if en_mantenimiento() and not es_admin(event.sender_id):
         await event.answer("Mantenimiento activo.", alert=True)
         return
@@ -1932,6 +2003,8 @@ admin_states = {}
 
 @bot.on(events.NewMessage(incoming=True, pattern=r"^/admin$"))
 async def cmd_admin(event):
+    if not event.is_private:
+        return
     if not es_admin(event.sender_id):
         return
     mant = en_mantenimiento()
@@ -1964,6 +2037,9 @@ async def cmd_admin(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_mant_toggle$"))
 async def cb_adm_mant(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2029,6 +2105,9 @@ async def cb_adm_mant(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_add$"))
 async def cb_adm_add(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2049,6 +2128,9 @@ async def cb_adm_add(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_del$"))
 async def cb_adm_del(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2068,6 +2150,9 @@ async def cb_adm_del(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_ban$"))
 async def cb_adm_ban(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2089,6 +2174,9 @@ async def cb_adm_ban(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_unban$"))
 async def cb_adm_unban(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2109,6 +2197,9 @@ async def cb_adm_unban(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_banned$"))
 async def cb_adm_banned(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2129,6 +2220,9 @@ async def cb_adm_banned(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_list$"))
 async def cb_adm_list(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2147,6 +2241,9 @@ async def cb_adm_list(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_stats$"))
 async def cb_adm_stats(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2171,6 +2268,9 @@ async def cb_adm_stats(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_registros$"))
 async def cb_adm_registros(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2196,6 +2296,9 @@ async def cb_adm_registros(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^adm_broadcast$"))
 async def cb_adm_broadcast(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2217,6 +2320,9 @@ async def cb_adm_broadcast(event):
 
 @bot.on(events.CallbackQuery(pattern=rb"^support_reply:(\d+)$"))
 async def cb_support_reply(event):
+    if await es_duplicado_cb(event):
+        await event.answer()
+        return
     if not es_admin(event.sender_id):
         await event.answer("Solo admin.", alert=True)
         return
@@ -2250,6 +2356,8 @@ async def cb_support_reply(event):
     and e.raw_text and e.raw_text not in KB_TEXTS))
 async def admin_state_input(event):
     uid = event.sender_id
+    if uid not in admin_states:
+        return
     state = admin_states[uid]
     action = state["action"]
     text = (event.raw_text or "").strip()
@@ -2387,6 +2495,8 @@ async def admin_state_input(event):
     and e.raw_text not in KB_TEXTS))
 async def user_state_input(event):
     uid = event.sender_id
+    if uid not in user_states:
+        return
     state = user_states[uid]
     action = state.get("action")
     text = (event.raw_text or "").strip()
